@@ -7,6 +7,12 @@
 //! connections, and each connection gets its own short-lived thread. Every loop checks the stop flag at least twice a second, so dropping the [`Service`]
 //! ends them promptly. Nothing here panics on what the network sends.
 //!
+//! Multicast doesn't cross a Tailscale tailnet, so the same adverts and queries are also sent as
+//! unicast UDP, on a port of their own ([`UNICAST_PORT`]), to the tailnet's online hosts (from the
+//! `tailscale` command, on desktop) and to whoever sent this device a unicast message lately. Such
+//! an advert carries no address record, so the sender's own address is used; a device found by
+//! multicast keeps its LAN address. Nothing else differs: pairing is still the handshake.
+//!
 //! The multicast group is joined again every half minute and when a send or a read fails, on
 //! every interface that can do multicast: a network that came up late, changed or woke from sleep
 //! is heard again without a restart.
@@ -40,6 +46,19 @@ use crate::identity::{Peer, Store, clean_name};
 use crate::secure::{Channel, HANDSHAKE_WITHIN};
 use crate::{Error, Result};
 
+/// The UDP port of unicast discovery (not 5353: the system's own mDNS responders share that one,
+/// and would be handed unicast datagrams meant for this app). Tests pass their own mDNS port, and
+/// get a unicast port derived from it ([`unicast_port`]).
+const UNICAST_PORT: u16 = 53530;
+/// How often the tailnet's hosts are listed again.
+#[cfg(not(target_os = "android"))]
+const TAILNET_EVERY: Duration = Duration::from_secs(30);
+/// The most tailnet hosts sent unicast adverts.
+#[cfg(not(target_os = "android"))]
+const MAX_TAILNET_HOSTS: usize = 64;
+/// How long, and from how many senders, unicast messages make a device answer in kind.
+const REPLIER_FOR: Duration = Duration::from_secs(30);
+const MAX_REPLIERS: usize = 8;
 /// How often this device announces itself.
 const BEACON_EVERY: Duration = Duration::from_secs(2);
 /// How often it asks who else is there.
@@ -121,6 +140,8 @@ struct Found {
     /// Who sent the advert.
     from: IpAddr,
     seen: Instant,
+    /// The advert came as a unicast one (over a tailnet): a fresh multicast entry isn't replaced by it.
+    via_unicast: bool,
 }
 
 impl Found {
@@ -138,6 +159,32 @@ struct State {
     not_paired_there: HashSet<String>,
     /// When each paired device was last asked whether it is still paired.
     checked: HashMap<String, Instant>,
+    /// Unicast discovery targets: the tailnet's online hosts, listed by the `tailscale` command.
+    tailnet: Vec<SocketAddr>,
+    /// Who sent a unicast message lately (oldest first): answered in kind.
+    repliers: VecDeque<(SocketAddr, Instant)>,
+}
+
+impl State {
+    /// Notes the sender of a unicast message; at most [`MAX_REPLIERS`], the oldest dropped.
+    fn add_replier(&mut self, who: SocketAddr, now: Instant) {
+        self.repliers.retain(|(a, t)| *a != who && now.saturating_duration_since(*t) < REPLIER_FOR);
+        if self.repliers.len() >= MAX_REPLIERS {
+            self.repliers.pop_front();
+        }
+        self.repliers.push_back((who, now));
+    }
+
+    /// Where unicast adverts and queries go now.
+    fn unicast_targets(&self, now: Instant) -> Vec<SocketAddr> {
+        let mut all = self.tailnet.clone();
+        for (a, t) in &self.repliers {
+            if now.saturating_duration_since(*t) < REPLIER_FOR && !all.contains(a) {
+                all.push(*a);
+            }
+        }
+        all
+    }
 }
 
 impl State {
@@ -182,6 +229,9 @@ struct Inner {
     abandoned: Mutex<VecDeque<Instant>>,
     /// A paired device is being asked whether it is still paired.
     checking: AtomicBool,
+    /// The tailnet's hosts are being listed.
+    #[cfg(not(target_os = "android"))]
+    listing: AtomicBool,
     /// The store that couldn't be used at start and was moved aside.
     lost: Option<PathBuf>,
 }
@@ -202,6 +252,8 @@ impl Inner {
             unknown_connections: AtomicUsize::new(0),
             abandoned: Mutex::new(VecDeque::new()),
             checking: AtomicBool::new(false),
+            #[cfg(not(target_os = "android"))]
+            listing: AtomicBool::new(false),
             lost,
         }
     }
@@ -430,6 +482,19 @@ fn mdns_socket(port: u16) -> Result<UdpSocket> {
     Ok(udp)
 }
 
+/// The unicast discovery port for an mDNS `port`: [`UNICAST_PORT`] for the real one, next to the
+/// test's own otherwise (as the tests' mDNS port is theirs alone).
+fn unicast_port(port: u16) -> u16 {
+    if port == beacon::PORT { UNICAST_PORT } else { port.wrapping_add(5000) }
+}
+
+/// The unicast discovery socket, on every interface.
+fn unicast_socket(port: u16) -> Result<UdpSocket> {
+    let udp = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port))?;
+    udp.set_read_timeout(Some(Duration::from_millis(400)))?;
+    Ok(udp)
+}
+
 impl Service {
     /// Opens (or creates) the store at `store_path` and starts listening. `default_name` names a
     /// new device. `port` is the multicast DNS port ([`beacon::PORT`], 5353; tests pass their own
@@ -446,10 +511,23 @@ impl Service {
         let spawn =
             |name: &str, f: Box<dyn FnOnce() + Send>| std::thread::Builder::new().name(name.into()).spawn(f).map_err(|e| Error::Io(e.to_string()));
         let send_udp = udp.try_clone()?;
+        // unicast discovery is an extra: without it (port taken) the service runs as before
+        let uni = unicast_socket(unicast_port(port)).and_then(|u| Ok((u.try_clone()?, u)));
+        let (uni_send, uni_listen) = match uni {
+            Ok((s, l)) => (Some(s), Some(l)),
+            Err(e) => {
+                log::warn!("peer: no unicast discovery (for tailnets): {e}");
+                (None, None)
+            }
+        };
         let i = inner.clone();
-        threads.push(spawn("peer-announce", Box::new(move || announce_loop(&i, &send_udp, port)))?);
+        threads.push(spawn("peer-announce", Box::new(move || announce_loop(&i, &send_udp, uni_send.as_ref(), port)))?);
         let i = inner.clone();
-        threads.push(spawn("peer-listen", Box::new(move || listen_loop(&i, &udp)))?);
+        threads.push(spawn("peer-listen", Box::new(move || listen_loop(&i, &udp, false)))?);
+        if let Some(l) = uni_listen {
+            let i = inner.clone();
+            threads.push(spawn("peer-listen-unicast", Box::new(move || listen_loop(&i, &l, true)))?);
+        }
         let i = inner.clone();
         threads.push(spawn("peer-accept", Box::new(move || accept_loop(&i, &tcp)))?);
         Ok(Service { inner, threads })
@@ -865,8 +943,9 @@ fn local_ip() -> Option<Ipv4Addr> {
 }
 
 /// The records that advertise `b`: PTR (type → instance), SRV (instance → host, port), TXT, and A
-/// (host → address) when the address is known. `ttl` 0 is the goodbye.
-fn advert(b: &Beacon, stype: &str, ttl: u32) -> Message {
+/// (host → address) when the address is known and `with_addr` (a unicast advert leaves it out: the
+/// receiver then uses the address the advert came from). `ttl` 0 is the goodbye.
+fn advert(b: &Beacon, stype: &str, ttl: u32, with_addr: bool) -> Message {
     let instance = format!("{}.{stype}", b.device_id);
     let host = format!("{}.local", b.device_id);
     let mut records = vec![
@@ -874,7 +953,7 @@ fn advert(b: &Beacon, stype: &str, ttl: u32) -> Message {
         Record { name: instance.clone(), ttl, flush: true, data: Data::Srv { port: b.port, target: host.clone() } },
         Record { name: instance, ttl, flush: true, data: Data::Txt(b.txt()) },
     ];
-    if let Some(ip) = local_ip() {
+    if let Some(ip) = local_ip().filter(|_| with_addr) {
         records.push(Record { name: host, ttl, flush: true, data: Data::A(ip) });
     }
     Message { flags: dns::FLAGS_RESPONSE, questions: vec![], records }
@@ -895,7 +974,71 @@ fn send(udp: &UdpSocket, port: u16, msg: &Message) -> bool {
     }
 }
 
-fn announce_loop(inner: &Arc<Inner>, udp: &UdpSocket, port: u16) {
+/// Sends `msg` unicast to each of `targets`; a target that can't be reached is skipped.
+fn send_unicast(udp: &UdpSocket, targets: &[SocketAddr], msg: &Message) {
+    let Some(bytes) = msg.encode() else { return };
+    for t in targets {
+        if let Err(e) = udp.send_to(&bytes, t) {
+            log::debug!("peer: unicast message to {t} not sent: {e}");
+        }
+    }
+}
+
+/// Lists the tailnet's online hosts, in the background, and stores them as unicast targets.
+#[cfg(not(target_os = "android"))]
+fn refresh_tailnet(inner: &Arc<Inner>, uni_port: u16) {
+    if inner.listing.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let i = inner.clone();
+    let spawned = std::thread::Builder::new().name("peer-tailnet".into()).spawn(move || {
+        let hosts = tailscale_status().map(|j| parse_tailscale_status(&j)).unwrap_or_default();
+        lock(&i.state).tailnet = hosts.into_iter().map(|ip| SocketAddr::new(IpAddr::V4(ip), uni_port)).collect();
+        i.listing.store(false, Ordering::Release);
+    });
+    if spawned.is_err() {
+        inner.listing.store(false, Ordering::Release);
+    }
+}
+
+/// The output of `tailscale status --json`, if the command can be run.
+#[cfg(not(target_os = "android"))]
+fn tailscale_status() -> Option<String> {
+    let mut commands = vec![PathBuf::from("tailscale")];
+    if cfg!(windows) {
+        commands.push(PathBuf::from(r"C:\Program Files\Tailscale\tailscale.exe"));
+    }
+    for c in commands {
+        let mut cmd = std::process::Command::new(&c);
+        cmd.args(["status", "--json"]).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // no console window
+        }
+        match cmd.output() {
+            Ok(o) if o.status.success() => return String::from_utf8(o.stdout).ok(),
+            Ok(o) => log::debug!("peer: {} status: {}", c.display(), o.status),
+            Err(e) => log::debug!("peer: {}: {e}", c.display()),
+        }
+    }
+    None
+}
+
+/// The first IPv4 address of each online peer in `tailscale status --json` (at most [`MAX_TAILNET_HOSTS`]).
+#[cfg(not(target_os = "android"))]
+fn parse_tailscale_status(json: &str) -> Vec<Ipv4Addr> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else { return Vec::new() };
+    let Some(peers) = v.get("Peer").and_then(|p| p.as_object()) else { return Vec::new() };
+    peers
+        .values()
+        .filter(|p| p.get("Online").and_then(|o| o.as_bool()) == Some(true))
+        .filter_map(|p| p.get("TailscaleIPs")?.as_array()?.iter().find_map(|ip| ip.as_str()?.parse::<Ipv4Addr>().ok()))
+        .take(MAX_TAILNET_HOSTS)
+        .collect()
+}
+
+fn announce_loop(inner: &Arc<Inner>, udp: &UdpSocket, uni: Option<&UdpSocket>, port: u16) {
     let stype = beacon::service_type();
     let query = Message { flags: 0, questions: vec![Question { name: stype.clone(), qtype: dns::TYPE_PTR }], records: vec![] };
     let mut last_announce: Option<Instant> = None;
@@ -906,9 +1049,18 @@ fn announce_loop(inner: &Arc<Inner>, udp: &UdpSocket, port: u16) {
     // the socket's group memberships (it was made with the default one), and when they were renewed
     let mut joined = vec![Ipv4Addr::UNSPECIFIED];
     let mut last_join: Option<Instant> = None;
+    #[cfg(not(target_os = "android"))]
+    let mut last_tailnet: Option<Instant> = None;
     let say = |msg: &Message| {
         if !send(udp, port, msg) {
             inner.rejoin.store(true, Ordering::Relaxed);
+        }
+    };
+    // the same, unicast (without the address record: the receiver uses the address it came from)
+    let say_unicast = |msg: &Message| {
+        if let Some(u) = uni {
+            let targets = lock(&inner.state).unicast_targets(Instant::now());
+            send_unicast(u, &targets, msg);
         }
     };
     while !inner.stop.load(Ordering::Relaxed) {
@@ -919,16 +1071,24 @@ fn announce_loop(inner: &Arc<Inner>, udp: &UdpSocket, port: u16) {
                 join_group(udp, &mut joined);
                 last_join = Some(Instant::now());
             }
+            // only the real service lists the tailnet: tests have their own targets
+            #[cfg(not(target_os = "android"))]
+            if uni.is_some() && port == beacon::PORT && last_tailnet.is_none_or(|t| t.elapsed() >= TAILNET_EVERY) {
+                last_tailnet = Some(Instant::now());
+                refresh_tailnet(inner, unicast_port(port));
+            }
             let due = last_announce.is_none_or(|t| t.elapsed() >= BEACON_EVERY) || inner.nudge.swap(false, Ordering::Relaxed);
             if due {
                 if let Some(b) = my_beacon(inner) {
-                    say(&advert(&b, &stype, RECORD_TTL));
+                    say(&advert(&b, &stype, RECORD_TTL, true));
+                    say_unicast(&advert(&b, &stype, RECORD_TTL, false));
                     announced = Some(b);
                 }
                 last_announce = Some(Instant::now());
             }
             if last_query.is_none_or(|t| t.elapsed() >= QUERY_EVERY) {
                 say(&query);
+                say_unicast(&query);
                 last_query = Some(Instant::now());
             }
             if last_check.elapsed() >= Duration::from_secs(1) {
@@ -936,7 +1096,8 @@ fn announce_loop(inner: &Arc<Inner>, udp: &UdpSocket, port: u16) {
                 check_one_due(inner);
             }
         } else if let Some(old) = announced.take() {
-            say(&advert(&old, &stype, 0));
+            say(&advert(&old, &stype, 0, true));
+            say_unicast(&advert(&old, &stype, 0, false));
             last_announce = None;
             // idle from here: whatever the network does meanwhile, join afresh when wanted again
             last_join = None;
@@ -944,11 +1105,13 @@ fn announce_loop(inner: &Arc<Inner>, udp: &UdpSocket, port: u16) {
         std::thread::sleep(Duration::from_millis(100));
     }
     if let Some(old) = announced {
-        send(udp, port, &advert(&old, &stype, 0));
+        send(udp, port, &advert(&old, &stype, 0, true));
+        say_unicast(&advert(&old, &stype, 0, false));
     }
 }
 
-fn listen_loop(inner: &Inner, udp: &UdpSocket) {
+/// Reads `udp` (the mDNS group, or with `unicast` the unicast discovery socket).
+fn listen_loop(inner: &Inner, udp: &UdpSocket, unicast: bool) {
     let stype = beacon::service_type();
     let mut buf = vec![0u8; beacon::MAX_LEN];
     while !inner.stop.load(Ordering::Relaxed) {
@@ -958,6 +1121,10 @@ fn listen_loop(inner: &Inner, udp: &UdpSocket) {
             Err(e) => {
                 // the interface went away under the socket: join again, and don't spin meanwhile
                 log::debug!("peer: mDNS read: {e}");
+                if unicast {
+                    std::thread::sleep(Duration::from_millis(200));
+                    continue;
+                }
                 inner.rejoin.store(true, Ordering::Relaxed);
                 std::thread::sleep(Duration::from_millis(200));
                 continue;
@@ -970,10 +1137,19 @@ fn listen_loop(inner: &Inner, udp: &UdpSocket) {
                 (store.identity.device_id.to_ascii_lowercase(), store.peers.iter().map(|p| p.device_id.clone()).collect::<HashSet<String>>())
             };
             let mut st = lock(&inner.state);
-            take_answers(&mut st.found, &msg, from.ip(), &stype, &me, &paired, Instant::now());
+            let now = Instant::now();
+            take_answers(&mut st.found, &msg, from.ip().to_canonical(), &stype, &me, &paired, now, unicast);
+            // an advert for this service type (not a goodbye) from a unicast sender: answer it
+            let advertises = msg.records.iter().any(|r| r.ttl > 0 && r.name.eq_ignore_ascii_case(&stype) && matches!(r.data, Data::Ptr(_)));
+            if unicast && advertises {
+                st.add_replier(from, now);
+            }
         } else if msg.questions.iter().any(|q| q.name.eq_ignore_ascii_case(&stype) && matches!(q.qtype, dns::TYPE_PTR | 255)) {
             // someone browses for us: answer by announcing now
             inner.nudge.store(true, Ordering::Relaxed);
+            if unicast {
+                lock(&inner.state).add_replier(from, Instant::now());
+            }
         }
     }
 }
@@ -989,7 +1165,17 @@ fn forget_oldest(found: &mut HashMap<String, Found>, which: impl Fn(&Found) -> b
 /// Adverts are not authenticated, so the list is kept useful under a flood of made-up ones:
 /// `paired` devices are never pushed out, one sender holds at most [`MAX_PER_SOURCE`] unpaired
 /// entries, and when the list is full the unpaired entry seen longest ago makes room.
-fn take_answers(found: &mut HashMap<String, Found>, msg: &Message, from: IpAddr, stype: &str, me: &str, paired: &HashSet<String>, now: Instant) {
+#[allow(clippy::too_many_arguments)]
+fn take_answers(
+    found: &mut HashMap<String, Found>,
+    msg: &Message,
+    from: IpAddr,
+    stype: &str,
+    me: &str,
+    paired: &HashSet<String>,
+    now: Instant,
+    via_unicast: bool,
+) {
     let suffix = format!(".{}", stype.to_ascii_lowercase());
     let label = |instance: &str| instance.strip_suffix(suffix.as_str()).map(str::to_string);
     let mut srv: HashMap<String, (u16, String, u32)> = HashMap::new();
@@ -1030,6 +1216,10 @@ fn take_answers(found: &mut HashMap<String, Found>, msg: &Message, from: IpAddr,
         if b.device_id == me {
             continue;
         }
+        // a unicast advert (over a tailnet) doesn't take over from a fresh multicast one: the LAN address stays
+        if via_unicast && found.get(&b.device_id).is_some_and(|f| !f.via_unicast && now.saturating_duration_since(f.seen) < GONE_AFTER) {
+            continue;
+        }
         if !found.contains_key(&b.device_id) {
             let is_paired = paired.contains(&b.device_id);
             if !is_paired && found.values().filter(|f| f.from == from && unpaired(f)).count() >= MAX_PER_SOURCE {
@@ -1044,7 +1234,7 @@ fn take_answers(found: &mut HashMap<String, Found>, msg: &Message, from: IpAddr,
             }
         }
         let ip = addr.get(&target).copied().unwrap_or(from);
-        found.insert(b.device_id.clone(), Found { beacon: b, ip, from, seen: now });
+        found.insert(b.device_id.clone(), Found { beacon: b, ip, from, seen: now, via_unicast });
     }
 }
 
