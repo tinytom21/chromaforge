@@ -53,7 +53,7 @@ const LOCALHOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 /// entry doesn't age, so the test doesn't depend on multicast working here).
 fn found_at(a: &Service, beacon: Beacon) {
     let seen = Instant::now() + Duration::from_secs(3600);
-    lock(&a.inner.state).found.insert(beacon.device_id.clone(), Found { beacon, ip: LOCALHOST, from: LOCALHOST, seen });
+    lock(&a.inner.state).found.insert(beacon.device_id.clone(), Found { beacon, ip: LOCALHOST, from: LOCALHOST, seen, via_unicast: false });
 }
 
 /// `a` finds `b` (what `b` advertises right now).
@@ -393,7 +393,16 @@ fn a_paired_devices_new_name_is_stored_once_authenticated() {
     {
         let paired: HashSet<String> = [a_id.clone()].into();
         let mut st = lock(&b.inner.state);
-        take_answers(&mut st.found, &advert(&spoof, &beacon::service_type(), 10), LOCALHOST, &beacon::service_type(), &b_id, &paired, Instant::now());
+        take_answers(
+            &mut st.found,
+            &advert(&spoof, &beacon::service_type(), 10, true),
+            LOCALHOST,
+            &beacon::service_type(),
+            &b_id,
+            &paired,
+            Instant::now(),
+            false,
+        );
         assert_eq!(st.found.get(&a_id).unwrap().beacon.name, "Evil");
     }
     assert_eq!(paired_entry(&b, &a_id).unwrap().name, "Studio");
@@ -590,7 +599,7 @@ fn advert_of(id: &str, pairing: bool, ttl: u32) -> Message {
         pairing,
         proto: beacon::PROTO,
     };
-    advert(&b, &beacon::service_type(), ttl)
+    advert(&b, &beacon::service_type(), ttl, true)
 }
 
 /// A sender address of its own for each `i`.
@@ -605,19 +614,19 @@ fn answers_fill_and_empty_the_found_list() {
     let now = Instant::now();
     let none = HashSet::new();
     let mut found = HashMap::new();
-    take_answers(&mut found, &advert_of("ab12", true, 10), src, &stype, "ff", &none, now);
+    take_answers(&mut found, &advert_of("ab12", true, 10), src, &stype, "ff", &none, now, false);
     let f = found.get("ab12").unwrap();
     assert!(f.beacon.pairing);
     assert_eq!(f.beacon.port, 4000);
     // our own advert is not a found device
-    take_answers(&mut found, &advert_of("ff", true, 10), src, &stype, "ff", &none, now);
+    take_answers(&mut found, &advert_of("ff", true, 10), src, &stype, "ff", &none, now, false);
     assert!(!found.contains_key("ff"));
     // a goodbye removes it
-    take_answers(&mut found, &advert_of("ab12", true, 0), src, &stype, "ff", &none, now);
+    take_answers(&mut found, &advert_of("ab12", true, 0), src, &stype, "ff", &none, now, false);
     assert!(found.is_empty());
     // the list is capped
     for i in 0..(MAX_FOUND + 20) {
-        take_answers(&mut found, &advert_of(&format!("{i:x}"), false, 10), source(i), &stype, "ff", &none, now);
+        take_answers(&mut found, &advert_of(&format!("{i:x}"), false, 10), source(i), &stype, "ff", &none, now, false);
     }
     assert_eq!(found.len(), MAX_FOUND);
 }
@@ -632,12 +641,12 @@ fn a_flood_of_adverts_leaves_room_for_real_devices() {
     let at = |i: usize| start + Duration::from_millis(i as u64);
     let paired: HashSet<String> = ["aa01".to_string()].into();
     let mut found = HashMap::new();
-    take_answers(&mut found, &advert_of("aa01", false, 10), source(0), &stype, "ff", &paired, at(0));
+    take_answers(&mut found, &advert_of("aa01", false, 10), source(0), &stype, "ff", &paired, at(0), false);
 
     // one sender, many devices: a handful are kept, the latest among them
     let flooder: IpAddr = Ipv4Addr::new(10, 9, 9, 9).into();
     for i in 0..1000 {
-        take_answers(&mut found, &advert_of(&format!("f{i:x}"), true, 10), flooder, &stype, "ff", &paired, at(i));
+        take_answers(&mut found, &advert_of(&format!("f{i:x}"), true, 10), flooder, &stype, "ff", &paired, at(i), false);
     }
     assert_eq!(found.values().filter(|f| f.from == flooder).count(), MAX_PER_SOURCE);
     assert!(found.contains_key(&format!("f{:x}", 999)));
@@ -645,21 +654,21 @@ fn a_flood_of_adverts_leaves_room_for_real_devices() {
 
     // many senders (forged addresses): the list fills, the paired device stays
     for i in 0..(MAX_FOUND * 3) {
-        take_answers(&mut found, &advert_of(&format!("e{i:x}"), true, 10), source(i + 1), &stype, "ff", &paired, at(1000 + i));
+        take_answers(&mut found, &advert_of(&format!("e{i:x}"), true, 10), source(i + 1), &stype, "ff", &paired, at(1000 + i), false);
     }
     assert_eq!(found.len(), MAX_FOUND);
     assert!(found.contains_key("aa01"), "a paired device is never pushed out");
 
     // a real device announces into the full list: it gets in
     let real: IpAddr = Ipv4Addr::new(192, 168, 1, 7).into();
-    take_answers(&mut found, &advert_of("bb02", true, 10), real, &stype, "ff", &paired, at(5000));
+    take_answers(&mut found, &advert_of("bb02", true, 10), real, &stype, "ff", &paired, at(5000), false);
     assert!(found.contains_key("bb02"));
     assert_eq!(found.len(), MAX_FOUND);
     // and stays while it keeps announcing between the made-up ones
     for i in 0..(MAX_FOUND * 3) {
-        take_answers(&mut found, &advert_of(&format!("d{i:x}"), true, 10), source(i + 1), &stype, "ff", &paired, at(5001 + i));
+        take_answers(&mut found, &advert_of(&format!("d{i:x}"), true, 10), source(i + 1), &stype, "ff", &paired, at(5001 + i), false);
         if i % 100 == 0 {
-            take_answers(&mut found, &advert_of("bb02", true, 10), real, &stype, "ff", &paired, at(5001 + i));
+            take_answers(&mut found, &advert_of("bb02", true, 10), real, &stype, "ff", &paired, at(5001 + i), false);
         }
     }
     assert!(found.contains_key("bb02") && found.contains_key("aa01"));
@@ -667,10 +676,10 @@ fn a_flood_of_adverts_leaves_room_for_real_devices() {
 
     // a paired device gets in even when everything listed is paired too
     let all: HashSet<String> = found.keys().cloned().chain(["cc03".to_string()]).collect();
-    take_answers(&mut found, &advert_of("cc03", false, 10), real, &stype, "ff", &all, at(9000));
+    take_answers(&mut found, &advert_of("cc03", false, 10), real, &stype, "ff", &all, at(9000), false);
     assert!(found.contains_key("cc03"));
     // an unpaired one doesn't push a paired one out
-    take_answers(&mut found, &advert_of("dd04", true, 10), source(7), &stype, "ff", &all, at(9001));
+    take_answers(&mut found, &advert_of("dd04", true, 10), source(7), &stype, "ff", &all, at(9001), false);
     assert!(!found.contains_key("dd04"));
     assert_eq!(found.len(), MAX_FOUND + 1);
 }
@@ -696,7 +705,7 @@ fn hostile_answers_are_ignored() {
     ];
     for records in cases {
         let msg = Message { flags: dns::FLAGS_RESPONSE, questions: vec![], records };
-        take_answers(&mut found, &msg, src, &stype, "ff", &HashSet::new(), Instant::now());
+        take_answers(&mut found, &msg, src, &stype, "ff", &HashSet::new(), Instant::now(), false);
     }
     assert!(found.is_empty());
 }
@@ -815,8 +824,8 @@ fn idle_strangers_cant_hold_every_connection_slot() {
         let stype = beacon::service_type();
         let paired: HashSet<String> = ["aa01".to_string()].into();
         let mut st = lock(&inner.state);
-        take_answers(&mut st.found, &advert_of("aa01", false, 10), paired_ip, &stype, "ff", &paired, Instant::now());
-        take_answers(&mut st.found, &advert_of("bb02", true, 10), other_ip, &stype, "ff", &paired, Instant::now());
+        take_answers(&mut st.found, &advert_of("aa01", false, 10), paired_ip, &stype, "ff", &paired, Instant::now(), false);
+        take_answers(&mut st.found, &advert_of("bb02", true, 10), other_ip, &stype, "ff", &paired, Instant::now(), false);
     }
     assert!(heard_paired_at(&inner, paired_ip));
     assert!(!heard_paired_at(&inner, other_ip));
@@ -844,4 +853,104 @@ fn idle_strangers_cant_hold_every_connection_slot() {
     inner.stop.store(true, Ordering::Relaxed);
     t.join().unwrap();
     let _ = std::fs::remove_file(&inner.store_path);
+}
+
+/// Two devices whose multicast can't reach each other (other mDNS ports): one is given the
+/// other's unicast address, as a tailnet host would be. The first finds the second by its unicast
+/// adverts, the second finds the first by answering whoever reached it; they pair and connect.
+#[test]
+fn devices_on_a_tailnet_find_each_other_by_unicast_and_pair() {
+    let dir = temp_dir("tailnet");
+    let (pa, pb) = (test_port(15), test_port(16));
+    let a = Service::start(dir.join("a.json"), "Desk", pa).unwrap();
+    let b = Service::start(dir.join("b.json"), "Tablet", pb).unwrap();
+    a.set_finding(true);
+    b.set_finding(true);
+    let (a_id, b_id) = (a.device_id(), b.device_id());
+    lock(&a.inner.state).tailnet.push(SocketAddr::new(LOCALHOST, unicast_port(pb)));
+    wait("a to see b", || a.status().found.iter().any(|f| f.device_id == b_id));
+    wait("b to see a", || b.status().found.iter().any(|f| f.device_id == a_id));
+    {
+        let st = lock(&a.inner.state);
+        assert!(st.found[&b_id].via_unicast);
+        assert_eq!(st.found[&b_id].ip, LOCALHOST);
+    }
+    a.pair(&b_id).unwrap();
+    wait("both to show the code", || stage_of(&a) == Some(Stage::Confirm) && stage_of(&b) == Some(Stage::Confirm));
+    assert_eq!(a.status().pairing.unwrap().code, b.status().pairing.unwrap().code);
+    a.confirm(true).unwrap();
+    b.confirm(true).unwrap();
+    wait("both paired", || stage_of(&a) == Some(Stage::Paired) && stage_of(&b) == Some(Stage::Paired));
+    // paired devices stay online through the unicast adverts alone
+    wait("each online for the other", || a.online_peers().len() == 1 && b.online_peers().len() == 1);
+    assert!(a.connect(&b_id).is_ok());
+    assert!(b.connect(&a_id).is_ok());
+    drop((a, b));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(target_os = "android"))]
+#[test]
+fn tailscale_status_lists_the_online_peers_ipv4() {
+    let json = r#"{
+        "Version": "1.60.0",
+        "Self": {"HostName": "me", "Online": true, "TailscaleIPs": ["100.64.0.1", "fd7a:115c:a1e0::1"]},
+        "Peer": {
+            "nodekey:aa": {"HostName": "phone", "Online": true, "TailscaleIPs": ["fd7a:115c:a1e0::2", "100.64.0.2"]},
+            "nodekey:bb": {"HostName": "old", "Online": false, "TailscaleIPs": ["100.64.0.3"]},
+            "nodekey:cc": {"HostName": "v6only", "Online": true, "TailscaleIPs": ["fd7a:115c:a1e0::4"]}
+        }
+    }"#;
+    assert_eq!(parse_tailscale_status(json), vec![Ipv4Addr::new(100, 64, 0, 2)]);
+    assert!(parse_tailscale_status("not json").is_empty());
+    assert!(parse_tailscale_status("{}").is_empty());
+}
+
+/// A unicast advert doesn't replace a fresh multicast entry (the LAN address stays); a multicast
+/// one replaces a unicast entry; a stale multicast entry gives way to a unicast one.
+#[test]
+fn a_unicast_advert_doesnt_override_a_fresh_multicast_one() {
+    let stype = beacon::service_type();
+    let (lan, tail): (IpAddr, IpAddr) = (Ipv4Addr::new(192, 168, 1, 7).into(), Ipv4Addr::new(100, 64, 0, 7).into());
+    let none = HashSet::new();
+    let now = Instant::now();
+    let mut found = HashMap::new();
+    take_answers(&mut found, &advert_of("ab12", true, 10), lan, &stype, "ff", &none, now, false);
+    take_answers(&mut found, &advert_of("ab12", true, 10), tail, &stype, "ff", &none, now + Duration::from_secs(1), true);
+    assert_eq!(found["ab12"].from, lan);
+    assert!(!found["ab12"].via_unicast);
+    // once the multicast entry is stale, the unicast one takes over
+    take_answers(&mut found, &advert_of("ab12", true, 10), tail, &stype, "ff", &none, now + GONE_AFTER + Duration::from_secs(1), true);
+    assert_eq!(found["ab12"].from, tail);
+    assert!(found["ab12"].via_unicast);
+    // and a multicast advert replaces it at any time
+    take_answers(&mut found, &advert_of("ab12", true, 10), lan, &stype, "ff", &none, now + GONE_AFTER + Duration::from_secs(2), false);
+    assert_eq!(found["ab12"].from, lan);
+    assert!(!found["ab12"].via_unicast);
+    // unicast adverts count against the per-sender cap like any other
+    for i in 0..(MAX_PER_SOURCE * 3) {
+        take_answers(&mut found, &advert_of(&format!("f{i:x}"), false, 10), tail, &stype, "ff", &none, now, true);
+    }
+    assert_eq!(found.values().filter(|f| f.from == tail).count(), MAX_PER_SOURCE);
+}
+
+#[test]
+fn repliers_are_capped_and_expire() {
+    let mut st = State::default();
+    let now = Instant::now();
+    let at = |i: usize| SocketAddr::new(source(i), UNICAST_PORT);
+    for i in 0..(MAX_REPLIERS + 5) {
+        st.add_replier(at(i), now + Duration::from_millis(i as u64));
+    }
+    assert_eq!(st.repliers.len(), MAX_REPLIERS);
+    // the oldest were dropped
+    assert!(!st.repliers.iter().any(|(a, _)| *a == at(0)));
+    assert!(st.repliers.iter().any(|(a, _)| *a == at(MAX_REPLIERS + 4)));
+    // the same sender again is one entry
+    st.add_replier(at(MAX_REPLIERS + 4), now + Duration::from_secs(1));
+    assert_eq!(st.repliers.len(), MAX_REPLIERS);
+    // targets: tailnet hosts and fresh repliers, each once
+    st.tailnet.push(at(MAX_REPLIERS + 4));
+    assert_eq!(st.unicast_targets(now + Duration::from_secs(2)).len(), MAX_REPLIERS);
+    assert_eq!(st.unicast_targets(now + REPLIER_FOR + Duration::from_secs(5)).len(), 1);
 }
