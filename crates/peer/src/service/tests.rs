@@ -212,7 +212,7 @@ fn pairing_checks_who_answered() {
 
     // a knows b under a key that isn't b's: neither direction pairs over it
     let stranger = Identity::generate("S").unwrap().public_key().unwrap();
-    lock(&a.inner.store).add_peer(Peer { device_id: b_id.clone(), name: "Tablet".into(), public_key: stranger.clone(), paired_at: 1 });
+    lock(&a.inner.store).add_peer(Peer { device_id: b_id.clone(), name: "Tablet".into(), public_key: stranger.clone(), paired_at: 1, address: None });
     lock(&a.inner.state).not_paired_there.insert(b_id.clone());
     introduce(&a, &b);
     a.pair(&b_id).unwrap();
@@ -810,7 +810,7 @@ fn idle_strangers_cant_hold_every_connection_slot() {
     // which address counts as a paired device's: one a paired device was heard at, lately
     let paired_ip: IpAddr = Ipv4Addr::new(192, 168, 1, 7).into();
     let other_ip: IpAddr = Ipv4Addr::new(192, 168, 1, 8).into();
-    lock(&inner.store).add_peer(Peer { device_id: "aa01".into(), name: "Tablet".into(), public_key: "k".into(), paired_at: 1 });
+    lock(&inner.store).add_peer(Peer { device_id: "aa01".into(), name: "Tablet".into(), public_key: "k".into(), paired_at: 1, address: None });
     {
         let stype = beacon::service_type();
         let paired: HashSet<String> = ["aa01".to_string()].into();
@@ -844,4 +844,104 @@ fn idle_strangers_cant_hold_every_connection_slot() {
     inner.stop.store(true, Ordering::Relaxed);
     t.join().unwrap();
     let _ = std::fs::remove_file(&inner.store_path);
+}
+
+/// A free TCP port (briefly bound, then released).
+fn free_port() -> u16 {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port()
+}
+
+/// A device started with `listen_port` in its stored config.
+fn start_listening(dir: &std::path::Path, name: &str, k: u16, port: u16) -> Service {
+    let path = dir.join(format!("{}.json", name.to_lowercase()));
+    let mut store = Store::load_or_create(&path, name).unwrap();
+    store.listen_port = Some(port);
+    store.save(&path).unwrap();
+    start(dir, name, k)
+}
+
+#[test]
+fn old_peers_json_loads_and_is_written_back_unchanged() {
+    let dir = temp_dir("oldjson");
+    let path = dir.join("peers.json");
+    let mut store = Store::load_or_create(&path, "Desk").unwrap();
+    store.add_peer(Peer { device_id: "aa".into(), name: "Tablet".into(), public_key: "k".into(), paired_at: 1, address: None });
+    store.save(&path).unwrap();
+    let before = std::fs::read_to_string(&path).unwrap();
+    assert!(!before.contains("address") && !before.contains("listenPort"), "{before}");
+    let loaded = Store::load_or_create(&path, "x").unwrap();
+    assert_eq!((loaded.listen_port, loaded.peers[0].address.clone()), (None, None));
+    loaded.save(&path).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    // with the fields set, they are kept
+    let mut set = loaded;
+    set.listen_port = Some(4711);
+    set.peers[0].address = Some("tablet.example.ts.net:4711".into());
+    set.save(&path).unwrap();
+    let again = Store::load_or_create(&path, "x").unwrap();
+    assert_eq!((again.listen_port, again.peers[0].address.as_deref()), (Some(4711), Some("tablet.example.ts.net:4711")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_taken_listen_port_falls_back_to_a_random_one() {
+    let dir = temp_dir("portfallback");
+    let taken = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let a = start_listening(&dir, "Desk", 5, port);
+    assert_ne!(a.inner.tcp_port, port);
+    drop(a);
+    let free = free_port();
+    let b = start_listening(&dir, "Tablet", 6, free);
+    assert_eq!(b.inner.tcp_port, free);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_peer_with_an_address_is_online_without_mdns() {
+    let dir = temp_dir("address");
+    let port = free_port();
+    let a = start(&dir, "Desk", 7);
+    let b = start_listening(&dir, "Tablet", 8, port);
+    let (a_id, b_id) = (a.device_id(), b.device_id());
+    let key = |s: &Service| lock(&s.inner.store).identity.public_key().unwrap();
+    let (a_key, b_key) = (key(&a), key(&b));
+    lock(&b.inner.store).add_peer(Peer { device_id: a_id.clone(), name: "Desk".into(), public_key: a_key, paired_at: 1, address: None });
+    lock(&a.inner.store).add_peer(Peer {
+        device_id: b_id.clone(),
+        name: "Tablet".into(),
+        public_key: b_key,
+        paired_at: 1,
+        address: Some(format!("localhost:{port}")),
+    });
+    // the periodic check reaches b at its address
+    wait("b to be online at its address", || {
+        check_one_due(&a.inner);
+        !a.online_peers().is_empty()
+    });
+    assert_eq!(a.online_peers()[0].device_id, b_id);
+    a.connect(&b_id).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_unreachable_address_leaves_the_peer_offline() {
+    let dir = temp_dir("badaddress");
+    let a = start(&dir, "Desk", 9);
+    let dead = free_port();
+    for address in [format!("127.0.0.1:{dead}"), "no-such-host.invalid:1".to_string(), "garbage".to_string()] {
+        lock(&a.inner.store).add_peer(Peer {
+            device_id: "bb".into(),
+            name: "Tablet".into(),
+            public_key: "k".into(),
+            paired_at: 1,
+            address: Some(address),
+        });
+        lock(&a.inner.state).checked.clear();
+        check_one_due(&a.inner);
+        wait("the check to end", || !a.inner.checking.load(Ordering::Relaxed));
+        assert!(a.online_peers().is_empty());
+        assert!(a.connect("bb").is_err());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

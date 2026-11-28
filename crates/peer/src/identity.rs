@@ -98,6 +98,10 @@ pub struct Peer {
     pub public_key: String,
     /// When it was paired (Unix seconds).
     pub paired_at: u64,
+    /// Where to reach it when mDNS can't (a VPN such as Tailscale): "host:port", the host a name or
+    /// an IP. Optional; set by editing `peers.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
 }
 
 /// What `peers.json` holds.
@@ -107,6 +111,10 @@ pub struct Store {
     pub identity: Identity,
     #[serde(default)]
     pub peers: Vec<Peer>,
+    /// A fixed TCP port to listen on instead of a random one (so a paired device can have a
+    /// manual [`Peer::address`] for this one). Optional; set by editing `peers.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen_port: Option<u16>,
 }
 
 /// The largest `peers.json` read (a damaged or hostile file is refused, not loaded).
@@ -185,7 +193,7 @@ impl Store {
     }
 
     fn create(path: &Path, name: &str) -> Result<Store> {
-        let store = Store { identity: Identity::generate(name)?, peers: Vec::new() };
+        let store = Store { identity: Identity::generate(name)?, peers: Vec::new(), listen_port: None };
         store.save(path)?;
         Ok(store)
     }
@@ -337,7 +345,7 @@ mod tests {
         let path = dir.join("peers.json");
         let _ = std::fs::remove_dir_all(&dir);
         let mut s = Store::load_or_create(&path, "Tablet").unwrap();
-        s.add_peer(Peer { device_id: "x".into(), name: "Desk".into(), public_key: s.identity.public_key().unwrap(), paired_at: 1 });
+        s.add_peer(Peer { device_id: "x".into(), name: "Desk".into(), public_key: s.identity.public_key().unwrap(), paired_at: 1, address: None });
         s.save(&path).unwrap();
         let again = Store::load_or_create(&path, "Other").unwrap();
         assert_eq!(again.identity.device_id, s.identity.device_id);
@@ -367,7 +375,7 @@ mod tests {
     }
 
     fn peer(id: &str, name: &str, paired_at: u64) -> Peer {
-        Peer { device_id: id.into(), name: name.into(), public_key: "k".into(), paired_at }
+        Peer { device_id: id.into(), name: name.into(), public_key: "k".into(), paired_at, address: None }
     }
 
     /// A store that can't be used is moved aside and replaced, whatever is in it; one that is
@@ -424,7 +432,7 @@ mod tests {
         assert!(on_disk.peer("aa").is_none() && on_disk.peer("bb").is_some());
 
         // another identity's file, or junk, is not merged (and is no error)
-        let mut stranger = Store { identity: Identity::generate("S").unwrap(), peers: vec![peer("cc", "C", 1)] };
+        let mut stranger = Store { identity: Identity::generate("S").unwrap(), peers: vec![peer("cc", "C", 1)], listen_port: None };
         stranger.save_merged(&path, None).unwrap();
         assert!(stranger.peer("bb").is_none());
         std::fs::write(&path, b"{ not json").unwrap();
@@ -465,7 +473,7 @@ mod tests {
 
     #[test]
     fn a_name_shared_with_another_device_is_reported() {
-        let mut s = Store { identity: Identity::generate("Desk").unwrap(), peers: vec![peer("aa", "Tablet", 1)] };
+        let mut s = Store { identity: Identity::generate("Desk").unwrap(), peers: vec![peer("aa", "Tablet", 1)], listen_port: None };
         assert!(!s.name_collides(&[]));
         assert!(s.name_collides(&["  desk".to_string()]));
         s.peers.push(peer("bb", "DESK", 2));

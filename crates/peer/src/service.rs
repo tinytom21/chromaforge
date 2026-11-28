@@ -73,6 +73,12 @@ const REJOIN_EVERY: Duration = Duration::from_secs(30);
 const REJOIN_NO_SOONER: Duration = Duration::from_secs(2);
 /// The most interfaces the group is joined on (the system allows about 20 per socket).
 const MAX_INTERFACES: usize = 16;
+/// How often a device only reachable at its configured address is tried: each try is a full
+/// handshake, over a VPN and maybe mobile data, so not often.
+const ADDRESS_CHECK_EVERY: Duration = Duration::from_secs(60);
+/// How long a device reached at its configured address counts as online after a check (longer
+/// than [`ADDRESS_CHECK_EVERY`]; a failed check drops it at once).
+const ADDRESS_FRESH: Duration = Duration::from_secs(90);
 /// How often a paired device that is online is asked whether it is still paired (and its name).
 const CHECK_EVERY: Duration = Duration::from_secs(60);
 /// A paired device advertising another name than the stored one is asked sooner than that.
@@ -138,9 +144,16 @@ struct State {
     not_paired_there: HashSet<String>,
     /// When each paired device was last asked whether it is still paired.
     checked: HashMap<String, Instant>,
+    /// Paired devices (by id) a check reached at their configured [`Peer::address`], and when.
+    by_address: HashMap<String, (SocketAddr, Instant)>,
 }
 
 impl State {
+    /// Where a check reached the paired device at its configured address, if that is recent.
+    fn by_address_fresh(&self, device_id: &str) -> Option<SocketAddr> {
+        self.by_address.get(device_id).filter(|(_, t)| t.elapsed() < ADDRESS_FRESH).map(|(a, _)| *a)
+    }
+
     fn current(&mut self, id: u64) -> Option<&mut Pairing> {
         self.pairing.as_mut().filter(|p| p.id == id)
     }
@@ -438,7 +451,15 @@ impl Service {
     pub fn start(store_path: PathBuf, default_name: &str, port: u16) -> Result<Service> {
         let (store, lost) = Store::load_or_recover(&store_path, default_name)?;
         let udp = mdns_socket(port)?;
-        let tcp = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        let tcp = match store.listen_port.map(|p| TcpListener::bind((Ipv4Addr::UNSPECIFIED, p))) {
+            Some(Ok(l)) => l,
+            wanted => {
+                if let Some(Err(e)) = wanted {
+                    log::warn!("peer: can't listen on the configured port: {e}; using a random one");
+                }
+                TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))?
+            }
+        };
         tcp.set_nonblocking(true)?;
         let tcp_port = tcp.local_addr()?.port();
         let inner = Arc::new(Inner::new(store, store_path, tcp_port, lost));
@@ -599,7 +620,10 @@ impl Service {
         store
             .peers
             .into_iter()
-            .filter(|p| st.found.get(&p.device_id).is_some_and(Found::fresh) && !st.not_paired_there.contains(&p.device_id))
+            .filter(|p| {
+                (st.found.get(&p.device_id).is_some_and(Found::fresh) || st.by_address_fresh(&p.device_id).is_some())
+                    && !st.not_paired_there.contains(&p.device_id)
+            })
             .collect()
     }
 
@@ -620,7 +644,10 @@ impl Service {
     fn paired_at(&self, device_id: &str) -> Result<(Peer, SocketAddr)> {
         let peer = lock(&self.inner.store).peer(device_id).cloned().ok_or(Error::NotPaired)?;
         let st = lock(&self.inner.state);
-        let f = st.found.get(device_id).filter(|f| f.fresh()).ok_or_else(|| Error::Protocol(format!("{} isn't on the network", peer.name)))?;
+        let Some(f) = st.found.get(device_id).filter(|f| f.fresh()) else {
+            let addr = st.by_address_fresh(device_id).ok_or_else(|| Error::Protocol(format!("{} isn't on the network", peer.name)))?;
+            return Ok((peer, addr));
+        };
         if f.beacon.proto != beacon::PROTO {
             return Err(Error::Version);
         }
@@ -801,6 +828,13 @@ fn note_name(inner: &Inner, device_id: &str, name: &str) {
     }
 }
 
+/// The socket address of a manual "host:port": IPv4 first, else IPv6. Blocks on DNS.
+fn resolve(address: &str) -> std::io::Result<SocketAddr> {
+    use std::net::ToSocketAddrs as _;
+    let all: Vec<SocketAddr> = address.to_socket_addrs()?.collect();
+    all.iter().find(|a| a.is_ipv4()).or(all.first()).copied().ok_or_else(|| std::io::Error::other("no address"))
+}
+
 /// Starts a check of one paired device that is due for it, if none is running: a device not
 /// asked for a while, or one advertising another name than the stored one (the advert only
 /// prompts the question; the name that is stored is the one the device answers with).
@@ -812,15 +846,24 @@ fn check_one_due(inner: &Arc<Inner>) {
     let due = {
         let mut st = lock(&inner.state);
         st.checked.retain(|id, _| peers.iter().any(|p| &p.device_id == id));
+        st.by_address.retain(|id, _| peers.iter().any(|p| &p.device_id == id));
         let due = peers.into_iter().find_map(|p| {
             // one that said "not paired" isn't asked again: pairing anew or its own hello clears that
             if st.not_paired_there.contains(&p.device_id) {
                 return None;
             }
-            let f = st.found.get(&p.device_id).filter(|f| f.fresh() && f.beacon.proto == beacon::PROTO)?;
+            let Some(f) = st.found.get(&p.device_id).filter(|f| f.fresh()) else {
+                // not heard by mDNS: try the configured address (resolved in the check's thread)
+                p.address.as_ref()?;
+                let due = st.checked.get(&p.device_id).is_none_or(|t| t.elapsed() >= ADDRESS_CHECK_EVERY);
+                return due.then_some((None, p));
+            };
+            if f.beacon.proto != beacon::PROTO {
+                return None;
+            }
             let wait = if f.beacon.name == p.name { CHECK_EVERY } else { CHECK_RENAMED_AFTER };
             let due = st.checked.get(&p.device_id).is_none_or(|t| t.elapsed() >= wait);
-            due.then(|| (SocketAddr::new(f.ip, f.beacon.port), p))
+            due.then(|| (Some(SocketAddr::new(f.ip, f.beacon.port)), p))
         });
         if let Some((_, p)) = &due {
             st.checked.insert(p.device_id.clone(), Instant::now());
@@ -831,8 +874,22 @@ fn check_one_due(inner: &Arc<Inner>) {
     inner.checking.store(true, Ordering::Relaxed);
     let running = Checking(inner.clone());
     let spawned = std::thread::Builder::new().name("peer-check".into()).spawn(move || {
-        if let Err(e) = check(&running.0, &peer, addr) {
-            log::debug!("peer: check of {}: {e}", peer.device_id);
+        let by_address = addr.is_none();
+        let addr = match addr {
+            Some(a) => Ok(a),
+            None => resolve(peer.address.as_deref().unwrap_or_default()),
+        };
+        match addr.map_err(Error::from).and_then(|a| check(&running.0, &peer, a).map(|()| a)) {
+            Ok(a) if by_address => {
+                lock(&running.0.state).by_address.insert(peer.device_id.clone(), (a, Instant::now()));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                if by_address {
+                    lock(&running.0.state).by_address.remove(&peer.device_id);
+                }
+                log::debug!("peer: check of {}: {e}", peer.device_id);
+            }
         }
     });
     if let Err(e) = spawned {
@@ -1257,8 +1314,10 @@ fn decide(inner: &Inner, id: u64, mut ch: Channel, name: &str) -> Result<Peer> {
             Err(_) => return Err(Error::Protocol("the other device ended the pairing".into())),
         }
     }
-    let peer = Peer { device_id: ch.peer_device.clone(), name: name.to_string(), public_key: ch.peer_key.clone(), paired_at: now_secs() };
     let mut store = lock(&inner.store);
+    // pairing the same device again keeps the address set for it by hand
+    let address = store.peer(&ch.peer_device).and_then(|p| p.address.clone());
+    let peer = Peer { device_id: ch.peer_device.clone(), name: name.to_string(), public_key: ch.peer_key.clone(), paired_at: now_secs(), address };
     store.add_peer(peer.clone());
     store.save_merged(&inner.store_path, None)?;
     Ok(peer)
