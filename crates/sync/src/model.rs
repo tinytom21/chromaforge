@@ -234,9 +234,12 @@ impl Collection {
         }
     }
 
-    /// Whether `device` may be sent the photos at `depth` by whoever holds them.
+    /// Whether `device` may be sent the photos at `depth` by whoever holds them. A device that takes
+    /// thumbnails may also be sent the smart preview of a photo it opens ([`Take::Thumbnails`]): any
+    /// grant that lets it take thumbnails lets it have previews, and it asks for one only for a photo
+    /// it opened.
     pub fn may_fetch(&self, device: &str, depth: Depth) -> bool {
-        depth != Depth::None && self.depth_for(device) >= depth
+        depth != Depth::None && (self.depth_for(device) >= depth || (depth == Depth::Preview && self.depth_for(device) == Depth::Thumb))
     }
 
     /// Takes over whatever `other` (the same collection on another device) wrote later. Says
@@ -369,7 +372,7 @@ mod tests {
     }
 
     /// Thumbnails sit between nothing and previews: a preview grant allows them, and a device that
-    /// takes them may be sent thumbnails but not previews.
+    /// takes them may be sent thumbnails, and a preview of a photo it opens, but not originals.
     #[test]
     fn thumbnails_are_taken_below_previews() {
         assert_eq!(Take::ALL.map(Take::depth), [Depth::None, Depth::Thumb, Depth::Preview, Depth::Full, Depth::Full]);
@@ -380,7 +383,8 @@ mod tests {
         c.takes.insert("tablet".into(), Lww::new(Take::Thumbnails, Stamp { t: 2, c: 0, d: 0 }));
         assert_eq!(c.take_of("tablet"), Take::Thumbnails);
         assert_eq!(c.depth_for("tablet"), Depth::Thumb);
-        assert!(c.may_fetch("tablet", Depth::Thumb) && !c.may_fetch("tablet", Depth::Preview));
+        assert!(c.may_fetch("tablet", Depth::Thumb) && c.may_fetch("tablet", Depth::Preview), "a photo it opens gets its preview");
+        assert!(!c.may_fetch("tablet", Depth::Full));
         // a device that takes previews may also be sent the smaller file
         c.takes.insert("phone".into(), Lww::new(Take::Previews, Stamp { t: 2, c: 0, d: 0 }));
         assert!(c.may_fetch("phone", Depth::Thumb) && c.may_fetch("phone", Depth::Preview));
