@@ -12,8 +12,10 @@ use crate::model::Group;
 use crate::pill::Depth;
 use crate::replica::Item;
 
-/// The protocol's version: devices with different versions don't exchange.
-pub const VERSION: u32 = 2;
+/// The protocol's version: devices with different versions don't exchange (each says why:
+/// [`Refusal::Protocol`]). 3: depths and takes include thumbnails (`thumb`, `thumbnails`), which
+/// a version 2 device can't read.
+pub const VERSION: u32 = 3;
 /// The most items in one batch.
 pub const MAX_ITEMS: usize = 400;
 /// File bytes travel in frames of this size.
@@ -206,6 +208,22 @@ mod tests {
         }
         assert_eq!(check(&me, &hello("26.47.0", 1_000_000_000 + 3_600_000)), Err(Refusal::Clock(60)));
         assert_eq!(check(&me, &Hello { proto: 1, ..hello("26.47.0", 1_000_000_000) }), Err(Refusal::Protocol));
+    }
+
+    /// A device from before thumbnails (version 2) is refused at the hello, before any message
+    /// naming a thumbnail could reach it; the messages carry thumbnails both ways.
+    #[test]
+    fn thumbnails_need_version_3_on_both_sides() {
+        assert_eq!(VERSION, 3);
+        let me = hello("26.49.0", 1_000_000_000);
+        assert_eq!(check(&me, &Hello { proto: 2, ..hello("26.49.0", 1_000_000_000) }), Err(Refusal::Protocol));
+        assert_eq!(check(&Hello { proto: 2, ..me.clone() }, &me), Err(Refusal::Protocol), "and the other way round");
+        let gets = Msg::Gets { wants: vec![Get { key: "sha1:ab".into(), depth: Depth::Thumb, offset: 0 }] };
+        let text = serde_json::to_string(&gets).unwrap();
+        assert!(text.contains(r#""depth":"thumb""#), "{text}");
+        assert_eq!(serde_json::from_str::<Msg>(&text).unwrap(), gets);
+        let blob = Msg::Blob { key: "sha1:ab".into(), depth: Depth::Thumb, size: 10, offset: 0 };
+        assert_eq!(serde_json::from_str::<Msg>(&serde_json::to_string(&blob).unwrap()).unwrap(), blob);
     }
 
     #[test]
