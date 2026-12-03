@@ -903,7 +903,7 @@ fn read_originals_and_reload_key_photos_by_the_sha1_they_compute() {
 /// batch again and again and each exchange moved one.)
 #[test]
 fn one_exchange_moves_a_queue_of_resent_items_longer_than_a_batch() {
-    if lan_skipped() {
+    if !lcc_testkit::lan_tests(true) {
         return;
     }
     let dir = lcc_testkit::TempDir::new("lcc-engine-sync-resend-queue");
