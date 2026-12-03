@@ -26,8 +26,10 @@ between. This page describes what is built, how it works, and its known limits. 
   `none` (not shared), `preview` (others get previews to develop on, can't add), `serve` (originals too, can't
   add), `sync` (any device adds; originals go both ways). The photos in no collection are a collection of their
   own per device (`unfiled:<device>`).
-- Every other device sets its **take**, never more than the grant allows: `none`, `previews` (edits go back),
-  `fullQuality` (originals; edits go back), `fullSync` (photos added there go to the others too).
+- Every other device sets its **take**, never more than the grant allows: `none`, `thumbnails` (small previews to
+  browse and develop; edits go back), `previews` (edits go back), `fullQuality` (originals; edits go back),
+  `fullSync` (photos added there go to the others too). A `preview` grant allows thumbnails; an Immich album
+  doesn't offer them (`Replica::set_take` refuses: the server has previews and originals only).
 - A collection created while the whole catalog syncs is *undecided* until the person answers (`sync.allow` or
   `sync.skip`); the UI asks at once.
 - A photo's record (develop settings, rating, flag, label, metadata) merges field by field, the later change
@@ -109,7 +111,7 @@ uploaded again. A link-only photo doesn't ask other devices for its original: it
 ## Pills
 
 Two letters and an arrow (`RF ↓`), no colour: where the original is (**L**ocal, **R**emote, **I**mmich,
-**E**qual: every device), how much of it is here (**F**ull, **P**review, **N**one), and which way changes still
+**E**qual: every device), how much of it is here (**F**ull, **P**review, **T**humbnail, **N**one), and which way changes still
 travel (`↑` this device is ahead, `↓` another is, none in step). The arrow pulses while an exchange moves it.
 `Session::sync_pill` and `Session::sync_collection_pill` are cached per replica generation and cheap per frame.
 
@@ -120,22 +122,48 @@ travel (`↑` this device is ahead, `↓` another is, none in step). The arrow p
    session listens on 127.0.0.1 only (`Reach::Loopback`), so tests never trigger a firewall prompt.
 2. Each exchange with one device runs on its own thread: both sides say hello (app version, clock, the group,
    any invitation), then trade record batches until nothing moves, then each asks for the files it lacks
-   (smart previews or originals) in 1 MiB frames into a `.part` file that a later exchange resumes.
+   (thumbnails, smart previews or originals) in 1 MiB frames into a `.part` file that a later exchange resumes.
 3. The threads never touch the catalog: they ask the session, which answers from `sync.tick` (the app calls it
    once a second while sync runs, Settings open or not). The catalog keeps one writer.
 4. Exchanges run about 2 s after a change here and every 20 s otherwise; **Sync Now** runs them at once.
+
+## Thumbnails and previews
+
+- How much of a photo a device holds is a `Depth` (`lcc_sync::pill`): `none` < `thumb` < `preview` < `full`.
+  `Depth::LEVELS` lists the levels; the per-collection progress on the Sync screen ("Thumbnails 900 / 5,000 ·
+  Previews …", `device_sync::progress`) counts each.
+- A **thumbnail** is a small smart preview: the same `.lcsp` format (`smart::encode_as` with `smart::THUMB`:
+  1024 px long edge, JPEG quality 80, mattes shrunk to a quarter of that), so it opens and edits like a smart
+  preview, at its size. It is kept in `<catalogue>/Thumbnails/<xx>/`, named like the smart preview, so a photo
+  can hold both; a smart preview wins when there is one. A photo with only a thumbnail renders from it by the
+  smart-preview path (`MediaCache::source_ref_plain`, and the render worker's fallback `smart::thumb_beside`);
+  `Session::sync_thumbnail_only` tells such a photo apart.
+- A device asks for the depth it takes; the device with the original serves the file it has
+  (`catalog::locate`). The device holding the originals **builds ahead** (`device_sync::build`): from
+  `sync.tick`, at most every 10 s and only after the replica or the catalogue changed, it queues each photo
+  whose thumbnail or smart preview another device of the group takes (a device that takes the originals gets
+  neither) and that it hasn't found built this session. Half the cores (at most 4, 2 on Android) build them,
+  one photo per worker, each a one-thread pool at background priority (`lcc_sysmem::background_thread_priority`:
+  nice 10 on Linux and Android, the lowest priority short of idle on Windows), decoding a photo once for both
+  proxies. A file that is complete and of the current encoding (`smart::is_current`) is left as it is. A proxy
+  asked for before it is built goes to the front of the queue and is answered "later"; one whose original
+  can't be read is answered "not here" and tried again after 10 minutes.
 
 ## Files on disk
 
 - `Chromaforge/sync/peers.json`: this device's identity and its paired devices.
 - `<catalogue>/sync/replica.json`: the replica of the catalog (group, collections, records).
-- `<catalogue>/Synced/`: originals and previews that came from other devices.
+- `<catalogue>/Synced/`: originals that came from other devices.
+- `<catalogue>/Smart Previews/`, `<catalogue>/Thumbnails/`: smart previews and thumbnails, made here or brought
+  from another device.
 
 ## Known limits
 
 Tracked in [gaps.md](gaps.md) (gaps 31–33).
 
 - Virtual copies, versions and history, and keywords as a tree don't travel.
+- Both devices need the same sync protocol (`lcc_sync::proto::VERSION`, 3 since thumbnails): a device on an
+  older one is refused with "update the app on both devices".
 - Both devices need the same release line, the version's first two numbers (`lcc_sync::proto::release_line`:
   patch releases of one line sync, #1294); the pairing handshake (`lcc-peer-v2` since 26.47.0) refuses a device
   on 26.46 or older, which shows only "connection closed" on the older side.
