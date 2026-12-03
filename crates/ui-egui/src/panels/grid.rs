@@ -461,7 +461,7 @@ impl GridAnchor {
 
 fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
-    let (generation, ids) = app.session.visible_shared();
+    let (generation, ids) = crate::frame_cost::time(crate::frame_cost::Phase::Query, || app.session.visible_shared());
     // header: source title + count
     let sel_n = app.session.selection.ids.len();
     let chips = lcc_engine::filter_chips(&app.session.filter, &app.session.catalog);
@@ -1143,6 +1143,10 @@ fn group_header(app: &mut LccApp, ui: &mut egui::Ui, run: &DateRun, ids: &[Photo
 /// [`lcc_engine::media::Session::embedded_thumb_is_final`]), which for a folder of raws on a
 /// network share is the difference between reading every file whole and reading a preview each.
 pub fn request_thumb(app: &mut LccApp, id: PhotoId, size: usize, priority: u32) {
+    crate::frame_cost::time(crate::frame_cost::Phase::Request, || request_thumb_inner(app, id, size, priority));
+}
+
+fn request_thumb_inner(app: &mut LccApp, id: PhotoId, size: usize, priority: u32) {
     // A slider drag changes the photos it edits every frame (the active one, the others of a
     // multi-photo edit, and those Auto Sync carries along). Under the loupe their thumbnails follow
     // once the drag ends, so their renders (a raw decode the first time) don't compete with the

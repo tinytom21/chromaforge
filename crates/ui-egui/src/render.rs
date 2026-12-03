@@ -2261,7 +2261,7 @@ impl Renderer {
                 self.textures.remove(&Slot::ThumbQuick(id));
             }
             let img = &rendered.image;
-            let color = color.unwrap_or_else(|| Arc::new(color_image(img)));
+            let color = color.unwrap_or_else(|| crate::frame_cost::time(crate::frame_cost::Phase::Upload, || Arc::new(color_image(img))));
             // the loupe's render stays readable on the CPU for the colour readout under the pointer
             let pixels = (self.keep_pixels || slot == Slot::Main).then(|| color.clone());
             let name = format!("{slot:?}");
@@ -2286,7 +2286,8 @@ impl Renderer {
             }
             match self.textures.get_mut(&slot) {
                 Some(t) => {
-                    t.tex.set(color, PHOTO_TEXTURE);
+                    crate::frame_cost::texture(u64::try_from(img.width.saturating_mul(img.height)).unwrap_or(0));
+                    crate::frame_cost::time(crate::frame_cost::Phase::Upload, || t.tex.set(color, PHOTO_TEXTURE));
                     t.native = None;
                     t.pixels = pixels;
                     t.key = r.key;
@@ -2299,7 +2300,8 @@ impl Renderer {
                     t.placement = r.placement;
                 }
                 None => {
-                    let tex = ctx.load_texture(name, color, PHOTO_TEXTURE);
+                    crate::frame_cost::texture(u64::try_from(img.width.saturating_mul(img.height)).unwrap_or(0));
+                    let tex = crate::frame_cost::time(crate::frame_cost::Phase::Upload, || ctx.load_texture(name, color, PHOTO_TEXTURE));
                     self.textures.insert(
                         slot,
                         Tex {
