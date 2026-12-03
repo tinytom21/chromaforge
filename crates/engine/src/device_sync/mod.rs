@@ -36,7 +36,7 @@ mod wire;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -163,6 +163,8 @@ pub(crate) struct Hub {
     /// A photo was opened since the files being fetched were planned ([`Session::sync_open`]): the fetch
     /// asks again before its next files, so the photo on screen doesn't wait behind the rest.
     pub replan: AtomicBool,
+    /// Microseconds the session has spent answering jobs (for the `sync-timing:` logs).
+    pub handle_us: AtomicU64,
 }
 
 /// App-registered job-queued callback ([`Session::set_sync_waker`]). Runs on exchange threads: keep it cheap; no
@@ -183,6 +185,7 @@ impl Hub {
             waker: Mutex::new(waker),
             pending: AtomicBool::new(false),
             replan: AtomicBool::new(false),
+            handle_us: AtomicU64::new(0),
         }
     }
 
@@ -1251,7 +1254,9 @@ pub(crate) fn tick(s: &mut Session) -> Result<Value> {
     let mut handled = 0;
     for job in jobs {
         handled += 1;
+        let t = Instant::now();
         answer_job(s, &hub, job);
+        hub.handle_us.fetch_add(u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX), Ordering::Relaxed);
     }
     // the proxies other devices take, built ahead of their asking
     #[cfg(not(target_arch = "wasm32"))]
