@@ -74,14 +74,19 @@ pub fn fsync(file: &std::fs::File) -> std::io::Result<()> {
 
 /// Run the calling thread below normal priority, so background renders and the render workers'
 /// fan-out never take the processor from the desktop and other apps. Returns whether the priority
-/// changed; anywhere but Windows it is `false` and nothing happens (the fallback). Safe to call from
-/// any thread, any number of times.
+/// changed; on Android the thread's nice value becomes 10 (`setpriority`), so the big cores go to the
+/// UI thread first; anywhere but Windows and Android it is `false` and nothing happens (the fallback).
+/// Safe to call from any thread, any number of times.
 pub fn lower_thread_priority() -> bool {
     #[cfg(windows)]
     {
         windows::lower()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "android")]
+    {
+        bionic::lower()
+    }
+    #[cfg(not(any(windows, target_os = "android")))]
     {
         false
     }
@@ -159,10 +164,26 @@ mod bionic {
     /// bionic malloc.h: purge the free pages (Android 9, API 28: the oldest the app runs on).
     const M_PURGE: c_int = -101;
 
+    /// The nice value of a background worker (0 is normal, 19 the lowest).
+    const BACKGROUND_NICE: c_int = 10;
+    /// `PRIO_PROCESS` (sys/resource.h): on Linux a `who` of a thread id sets that one thread's nice value.
+    const PRIO_PROCESS: c_int = 0;
+
     unsafe extern "C" {
+        /// bionic: the calling thread's kernel id (API 21).
+        fn gettid() -> c_int;
+        /// bionic: set the nice value of the process / thread `who` names. Returns 0, or -1 on failure.
+        fn setpriority(which: c_int, who: u32, prio: c_int) -> c_int;
         /// bionic malloc: set an allocator option. Returns 1 when the option was taken, 0 when it
         /// is unknown to this Android or the allocator in use.
         fn mallopt(param: c_int, value: c_int) -> c_int;
+    }
+
+    /// Nice the calling thread to [`BACKGROUND_NICE`]. Whether it took.
+    pub fn lower() -> bool {
+        // SAFETY: `gettid` takes nothing and returns the caller's id; `setpriority` takes only integers
+        // and changes this thread's scheduling weight, no memory. A refusal returns -1, nothing else.
+        unsafe { setpriority(PRIO_PROCESS, gettid().cast_unsigned(), BACKGROUND_NICE) == 0 }
     }
 
     pub fn release() -> usize {

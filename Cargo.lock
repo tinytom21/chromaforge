@@ -5485,6 +5485,7 @@ dependencies = [
  "jpeg-encoder",
  "lcc-brand",
  "lcc-raster",
+ "lcc-sysmem",
  "log",
  "siphasher",
  "zune-core",
