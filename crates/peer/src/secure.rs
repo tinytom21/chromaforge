@@ -234,6 +234,9 @@ pub struct Channel {
     recv: ChaCha20Poly1305,
     sent: u64,
     received: u64,
+    /// Plaintext bytes sent and received so far (for timing logs).
+    sent_bytes: u64,
+    recv_bytes: u64,
     /// The largest frame accepted now ([`MAX_SMALL_FRAME`] until [`Channel::allow_large_frames`]).
     max_frame: usize,
     /// When set, reads fail once this instant passes (see [`Channel::set_deadline`]).
@@ -338,6 +341,8 @@ impl Channel {
             recv: ChaCha20Poly1305::new(Key::from_slice(recv)),
             sent: 0,
             received: 0,
+            sent_bytes: 0,
+            recv_bytes: 0,
             max_frame: MAX_SMALL_FRAME,
             deadline,
             read_timeout: None,
@@ -353,6 +358,7 @@ impl Channel {
         }
         let n = nonce(self.sent);
         self.sent = self.sent.checked_add(1).ok_or_else(|| Error::Protocol("channel exhausted".into()))?;
+        self.sent_bytes += plaintext.len() as u64;
         // the kind travels in the clear but is authenticated: one buffer, the ciphertext
         let ct = self
             .send
@@ -363,6 +369,11 @@ impl Channel {
         self.stream.write_all(&ct)?;
         self.stream.flush()?;
         Ok(())
+    }
+
+    /// Plaintext bytes (sent, received) over this channel so far.
+    pub fn byte_counts(&self) -> (u64, u64) {
+        (self.sent_bytes, self.recv_bytes)
     }
 
     /// Sends a message frame (the other side receives [`Frame::Json`]).
@@ -394,6 +405,7 @@ impl Channel {
             .recv
             .decrypt(Nonce::from_slice(&n), Payload { msg: &ct, aad: &[kind] })
             .map_err(|_| Error::Protocol("a message failed to decrypt".into()))?;
+        self.recv_bytes += plain.len() as u64;
         Ok(if kind == KIND_BYTES { Frame::Bytes(plain) } else { Frame::Json(plain) })
     }
 

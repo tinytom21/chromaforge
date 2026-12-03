@@ -30,7 +30,7 @@ mod wire;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -131,6 +131,8 @@ pub(crate) struct Hub {
     pub moving: Mutex<HashSet<String>>,
     offers: Mutex<Vec<Offer>>,
     tried: Mutex<HashMap<String, Instant>>,
+    /// Microseconds the session has spent answering jobs (for the `sync-timing:` logs).
+    pub handle_us: AtomicU64,
 }
 
 impl Hub {
@@ -248,6 +250,7 @@ impl State {
                 moving: Mutex::new(HashSet::new()),
                 offers: Mutex::new(Vec::new()),
                 tried: Mutex::new(HashMap::new()),
+                handle_us: AtomicU64::new(0),
             });
             let h = hub.clone();
             svc.set_hello_handler(Arc::new(move |peer, ch| wire::answer(&h, peer, ch)));
@@ -936,7 +939,9 @@ pub(crate) fn tick(s: &mut Session) -> Result<Value> {
     let mut handled = 0;
     for job in jobs {
         handled += 1;
+        let t = Instant::now();
         answer_job(s, &hub, job);
+        hub.handle_us.fetch_add(u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX), Ordering::Relaxed);
     }
     let me = svc.device_id();
     let every = s.device_sync.exchange_every.unwrap_or(EXCHANGE_EVERY);
