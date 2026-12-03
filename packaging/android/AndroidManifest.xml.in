@@ -27,6 +27,8 @@
         android:extractNativeLibs="false"
         android:allowBackup="false"
         {{legacy_storage}}>
+        <!-- fork: lets `simpleperf` on a non-rooted phone sample the app (no debugger, no other effect) -->
+        <profileable android:shell="true" />
         <activity
             android:name=".MainActivity"
             android:exported="true"
