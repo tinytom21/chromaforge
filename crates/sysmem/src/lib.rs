@@ -21,12 +21,13 @@
 //!
 //! [`lower_thread_priority`] runs the calling thread below normal priority (Windows'
 //! `SetThreadPriority`), so renders leave the desktop responsive; [`lowest_thread_priority`] lower
-//! still, for work done ahead of time that must yield to the renders.
+//! still, for work done ahead of time that must yield to the renders; [`background_thread_priority`]
+//! the same, and nice 10 on Linux too, for work made ahead of another device's request (sync).
 //!
 //! [`free_disk_space`] says how much room a drive has (Windows' `GetDiskFreeSpaceExW`; elsewhere
 //! POSIX `df`, no system call of our own), for the preview cache's automatic size.
 //!
-//! This is one of the workspace's few crates allowed `unsafe` (two FFI calls in `macos`, one in
+//! This is one of the workspace's few crates allowed `unsafe` (two FFI calls in `macos`, three in
 //! `glibc`, one in `bionic`, three in `windows`). Its API is safe; on failure or on other platforms each call simply does nothing.
 //!
 //! It also says how much memory the process may use ([`limits`], safe std-only code): physical RAM
@@ -102,6 +103,30 @@ pub fn lowest_thread_priority() -> bool {
         windows::lowest()
     }
     #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Run the calling thread as work made ahead of time that must take only the processor time the
+/// app and the desktop leave (device sync's thumbnails and previews, built before another device
+/// asks): on Windows the lowest priority short of idle ([`lowest_thread_priority`]), on Linux
+/// (glibc) and Android nice 10 on this thread (`setpriority`). Returns whether the priority changed;
+/// elsewhere it is `false` and nothing happens. Safe to call from any thread, any number of times.
+pub fn background_thread_priority() -> bool {
+    #[cfg(windows)]
+    {
+        windows::lowest()
+    }
+    #[cfg(target_os = "android")]
+    {
+        bionic::lower()
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        glibc::lower()
+    }
+    #[cfg(not(any(windows, target_os = "android", all(target_os = "linux", target_env = "gnu"))))]
     {
         false
     }
@@ -205,11 +230,29 @@ mod bionic {
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[allow(unsafe_code)]
 mod glibc {
+    use std::ffi::c_int;
+
+    /// The nice value of work made ahead of time (0 is normal, 19 the lowest).
+    const BACKGROUND_NICE: c_int = 10;
+    /// `PRIO_PROCESS` (sys/resource.h): on Linux a `who` of a thread id sets that one thread's nice value.
+    const PRIO_PROCESS: c_int = 0;
+
     unsafe extern "C" {
+        /// glibc 2.30+: the calling thread's kernel id.
+        fn gettid() -> c_int;
+        /// glibc: set the nice value of the process / thread `who` names. Returns 0, or -1 on failure.
+        fn setpriority(which: c_int, who: u32, prio: c_int) -> c_int;
         /// glibc malloc: return free memory at the top of the heap, and the free whole pages inside
         /// every arena, to the system, leaving `pad` bytes untrimmed. Returns 1 when memory was
         /// released, 0 otherwise.
         fn malloc_trim(pad: usize) -> std::ffi::c_int;
+    }
+
+    /// Nice the calling thread to [`BACKGROUND_NICE`]. Whether it took.
+    pub fn lower() -> bool {
+        // SAFETY: `gettid` takes nothing and returns the caller's id; `setpriority` takes only integers
+        // and changes this thread's scheduling weight, no memory. A refusal returns -1, nothing else.
+        unsafe { setpriority(PRIO_PROCESS, gettid().cast_unsigned(), BACKGROUND_NICE) == 0 }
     }
 
     pub fn release() -> usize {
@@ -402,6 +445,12 @@ mod tests {
             assert_eq!(sum, 499_500);
             assert_eq!(changed, cfg!(windows));
             assert_eq!(again, cfg!(windows));
+        }
+        // a thread set to background work keeps working (raising the nice value is always allowed)
+        {
+            let (changed, sum) = std::thread::spawn(|| (super::background_thread_priority(), (0..1000u64).sum::<u64>())).join().unwrap();
+            assert_eq!(sum, 499_500);
+            assert_eq!(changed, cfg!(any(windows, target_os = "android", all(target_os = "linux", target_env = "gnu"))));
         }
     }
 
