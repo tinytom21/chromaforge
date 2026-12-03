@@ -69,6 +69,7 @@ pub mod face_menu;
 mod focus_scan;
 pub mod focus_watch;
 pub mod folder_poll;
+mod frame_cost;
 mod frame_rate;
 pub mod headless;
 pub mod help_link;
@@ -2424,6 +2425,7 @@ impl LccApp {
     pub fn logic(&mut self, ctx: &egui::Context) {
         i18n::set_language(self.ui.language);
         self.frame_log.clear();
+        frame_cost::take();
         // (a frame that focuses, unfocuses, hides or shows the window says so in its log, and is timed)
         if let Some(what) = self.focus_watch.observe(focus_watch::WindowState::of(ctx), self.perf.host_frame_ms) {
             self.note_ran(what);
@@ -2540,7 +2542,7 @@ impl LccApp {
         }
         // (lapped: a slow frame's log names what cost it)
         let mut lap = now_ms();
-        self.renderer.poll(ctx, &mut self.session);
+        frame_cost::time(frame_cost::Phase::Renders, || self.renderer.poll(ctx, &mut self.session));
         self.lap(&mut lap, "logic.renders");
         merge::poll(self, ctx);
         import::poll_scan(self, ctx);
@@ -2564,7 +2566,7 @@ impl LccApp {
         #[cfg(not(target_arch = "wasm32"))]
         panels::connections::pump(self, ctx);
         #[cfg(not(target_arch = "wasm32"))]
-        panels::peer_sync::pump(self, ctx);
+        frame_cost::time(frame_cost::Phase::Sync, || panels::peer_sync::pump(self, ctx));
         #[cfg(not(target_arch = "wasm32"))]
         panels::peer_sync::dialogs(self, ctx);
         // back from an external editor: pick up the files it saved
@@ -3085,6 +3087,11 @@ impl LccApp {
         self.perf.max_update_ms = self.perf.max_update_ms.max(self.perf.update_ms);
         self.focus_watch.finish(self.perf.logic_ms, self.perf.frame_ms);
         self.note_slow_frame(ctx.cumulative_pass_nr());
+        // (always taken, so the next frame starts from zero)
+        let costs = frame_cost::take();
+        if self.perf.update_ms >= frame_cost::LOG_FROM_MS && ctx.cumulative_pass_nr() > 10 {
+            log::info!("{}", costs.line(self.perf.update_ms, self.perf.logic_ms, self.perf.frame_ms));
+        }
     }
 
     /// Remember that `what` ran in this frame (see [`SlowFrame`]).
@@ -3237,7 +3244,7 @@ impl LccApp {
         if std::mem::take(&mut self.ui.quit) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        self.library_changed(&ctx);
+        frame_cost::time(frame_cost::Phase::Query, || self.library_changed(&ctx));
         // (a tool panel opened some other way still remembers the panel it took the place of)
         self.ui.note_right();
         // a picker armed in another tab or panel than the one on show is put away
