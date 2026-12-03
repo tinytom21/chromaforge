@@ -625,7 +625,7 @@ fn views(ui: &mut egui::Ui, app: &mut LccApp) {
     panels::alternatives::show(app, ui);
     let rect = ui.available_rect_before_wrap();
     crate::view_state::around(app, ui, rect, |app, ui| match app.ui.view {
-        ViewMode::PhotoGrid | ViewMode::SquareGrid => panels::grid::show(app, ui),
+        ViewMode::PhotoGrid | ViewMode::SquareGrid => crate::frame_cost::time(crate::frame_cost::Phase::Grid, || panels::grid::show(app, ui)),
         ViewMode::Detail => panels::detail::show(app, ui),
         ViewMode::Compare => panels::compare::show_compare(app, ui),
         ViewMode::Survey => panels::compare::show_survey(app, ui),
