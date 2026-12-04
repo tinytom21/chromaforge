@@ -806,8 +806,24 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
         // no photo selected and no active photo (Cmd+D clears the active photo too)
         let _ = app.run("library.select", json!({"ids": [], "mode": "replace"}));
     }
-    // where the view is in the shoot: "1,234 / 2,233" by the scroll bar while it is dragged or the view scrolls
-    scroll_position_label(app, ui, scroll_rect, viewport_seen, total_h, &ids, &lay);
+    // where the view is in the shoot: "1,234 / 2,233" by the scroll bar while it is dragged or the view scrolls.
+    // The Modern layout's fast-scroll handle carries a small date label instead (below).
+    if modern {
+        // (without date groups, the day the first photo at the top of the view was taken)
+        let top = viewport_seen.top();
+        let date = match scroll_date_key(&runs, &lay.rows, top) {
+            Some(key) => crate::i18n::date_pill(key),
+            None => lay
+                .rows
+                .get(lay.rows.partition_point(|r| r.bottom < top))
+                .and_then(|r| ids.get(r.start))
+                .and_then(|id| app.session.catalog.photo(*id))
+                .and_then(|p| p.captured.as_deref().and_then(|c| c.get(..10)).and_then(crate::i18n::date_pill)),
+        };
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("modern-grid-scroll-date"), date.unwrap_or_default()));
+    } else {
+        scroll_position_label(app, ui, scroll_rect, viewport_seen, total_h, &ids, &lay);
+    }
     // the Modern layout's fast-scroll handle: where the view is, how far it may go, how tall the shoot is
     if viewport_seen.is_positive() {
         ui.ctx().data_mut(|d| {
@@ -1374,6 +1390,15 @@ pub(crate) fn group_digits(n: usize) -> String {
         out.push(c);
     }
     out
+}
+
+/// The date group (its key: `2018-03-12`, `2018-03`, `2018`, empty for no date) of the photos at
+/// the top of a view scrolled to `top` (layout coordinates): the group of the first row that
+/// reaches into the view (or the next one below, when only a header does). `None` for no groups or no rows.
+pub(crate) fn scroll_date_key<'a>(runs: &'a [DateRun], rows: &[GridRow], top: f32) -> Option<&'a str> {
+    let row = rows.get(rows.partition_point(|r| r.bottom < top)).or(rows.last())?;
+    let g = runs.partition_point(|r| r.start <= row.start).checked_sub(1)?;
+    runs.get(g).map(|r| r.key.as_str())
 }
 
 /// While the grid scrolls (or its bar is dragged): a label by the bar saying where the view is in
@@ -2675,6 +2700,27 @@ mod tests {
         assert_eq!(resolve_group(GroupBy::Auto, 120.0), GroupBy::Month);
         assert_eq!(resolve_group(GroupBy::Auto, 220.0), GroupBy::Day);
         assert_eq!(resolve_group(GroupBy::Day, 45.0), GroupBy::Day, "a chosen grouping is kept");
+    }
+
+    #[test]
+    fn the_scroll_label_names_the_group_at_the_top_of_the_view() {
+        let run = |key: &str, start, count| DateRun { key: key.into(), label: String::new(), start, count };
+        let runs = vec![run("2018-03-12", 0, 30), run("2018-03-02", 30, 12), run("", 42, 6)];
+        let spans: Vec<(usize, usize)> = runs.iter().map(|r| (r.start, r.count)).collect();
+        let lay = layout(&[1.0; 48], &spans, 390.0, 130.0, true);
+        let at = |top: f32| scroll_date_key(&runs, &lay.rows, top);
+        assert_eq!(at(0.0), Some("2018-03-12"));
+        assert_eq!(at(lay.rows[lay.rows.len() - 1].top), Some(""), "photos without a date");
+        let second = lay.rows.iter().find(|r| r.start == 30).expect("the second group's first row");
+        assert_eq!(at(second.top), Some("2018-03-02"));
+        let before = lay.rows.iter().find(|r| r.end == 30).expect("the first group's last row");
+        assert_eq!(at(before.bottom - 1.0), Some("2018-03-12"), "still in the first group's last row");
+        assert_eq!(at(before.bottom + 1.0), Some("2018-03-02"), "the second group's header reaches the view: its photos are next");
+        // past the end: the last group; no rows or groups: nothing
+        assert_eq!(at(1.0e6), Some(""));
+        assert_eq!(scroll_date_key(&runs, &[], 0.0), None);
+        assert_eq!(scroll_date_key(&[], &lay.rows, 0.0), None);
+        assert_eq!(crate::i18n::date_pill("2018-03-12").map(|s| s.is_empty()), Some(false));
     }
 
     #[test]
