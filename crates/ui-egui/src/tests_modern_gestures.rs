@@ -556,3 +556,55 @@ fn holding_shows_the_original_until_the_finger_lifts() {
         assert_eq!(h.app.ui.before_after, BeforeAfter::Off, "{id}: letting go shows the edit again");
     }
 }
+
+/// Two fingers on the library grid change its thumbnail size on the phone layout, down to the
+/// phone's minimum, without scrolling it, picking a photo or opening one.
+#[test]
+fn pinching_the_grid_changes_the_thumbnail_size_and_selects_nothing() {
+    let mut h = library([390.0, 700.0]);
+    exec(&mut h, "view.photoGrid", json!({}));
+    h.app.ui.thumb_size = 160.0;
+    h.step();
+    let selected = h.app.session.selection.ids.clone();
+    let grid = rect(&h, "grid:scroll").expect("the grid");
+    let mid = grid.center();
+    let touch = |id: u64, phase: egui::TouchPhase, pos: egui::Pos2| egui::Event::Touch {
+        device_id: egui::TouchDeviceId(0),
+        id: egui::TouchId(id),
+        phase,
+        pos,
+        force: None,
+    };
+    let (a, b) = (mid - egui::vec2(30.0, 0.0), mid + egui::vec2(30.0, 0.0));
+    h.app.synthetic.push(touch(1, egui::TouchPhase::Start, a));
+    h.app.synthetic.push(egui::Event::PointerMoved(a));
+    h.app.synthetic.push(egui::Event::PointerButton { pos: a, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.step();
+    h.app.synthetic.push(touch(2, egui::TouchPhase::Start, b));
+    h.step();
+    // fingers together, then apart
+    for (sign, frames) in [(-1.0f32, 12), (1.0, 10)] {
+        let before = h.app.ui.thumb_size;
+        for i in 1..=frames {
+            let d = 30.0 + sign * (2.2 * i as f32);
+            let (pa, pb) = (mid - egui::vec2(d.max(3.0), 0.0), mid + egui::vec2(d.max(3.0), 0.0));
+            h.app.synthetic.push(touch(1, egui::TouchPhase::Move, pa));
+            h.app.synthetic.push(egui::Event::PointerMoved(pa));
+            h.app.synthetic.push(touch(2, egui::TouchPhase::Move, pb));
+            h.step();
+        }
+        let after = h.app.ui.thumb_size;
+        if sign < 0.0 {
+            assert!(after < before - 1.0, "fingers together make the thumbnails smaller ({before} → {after})");
+            assert!(after >= crate::state::THUMB_SIZE_MIN_PHONE, "never below the phone's minimum ({after})");
+        }
+    }
+    h.app.synthetic.push(touch(2, egui::TouchPhase::End, b));
+    h.app.synthetic.push(touch(1, egui::TouchPhase::End, a));
+    h.app.synthetic.push(egui::Event::PointerButton { pos: a, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    h.app.synthetic.push(egui::Event::PointerGone);
+    h.settle(SETTLE);
+    assert_eq!(h.app.ui.module, ModuleId::Library, "a pinch opens nothing");
+    assert!(!h.app.ui.modern.selecting, "and starts no picking");
+    assert_eq!(h.app.session.selection.ids, selected, "and picks no photo");
+}
