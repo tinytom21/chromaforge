@@ -11,7 +11,7 @@
 
 use std::sync::Arc;
 
-use egui::{Align2, Color32, Id, Rect, Sense, Stroke, WidgetType, pos2, vec2};
+use egui::{Align2, Color32, Id, Rect, Sense, Stroke, StrokeKind, WidgetType, pos2, vec2};
 use lcc_catalog::Photo;
 use serde_json::{Value, json};
 
@@ -138,13 +138,19 @@ fn search(app: &mut LccApp, ui: &egui::Ui, area: Rect) {
 
 /// How long the fast-scroll handle stays after the view stops moving (s).
 const HANDLE_FADE: f64 = 1.2;
+/// The handle's grab area: as wide as a thumb (points), though the bar it draws is [`HANDLE_BAR`].
+const HANDLE_GRAB: f32 = 48.0;
+/// The drawn bar's width (points).
+const HANDLE_BAR: f32 = 8.0;
+/// The handle's shortest length (points): a finger-sized target however long the library is.
+const HANDLE_MIN: f32 = 64.0;
 
 /// The fast-scroll handle along the grid's right edge: while the view moves — a swipe, a glide,
 /// the thumb itself dragged — a finger-sized thumb appears on a faint track and fades out
 /// [`HANDLE_FADE`] after it stops. Dragging the thumb takes the view straight to where it is
 /// taken: one drag reaches the start or the end of the library. The thumb covers the share of the
-/// track the view covers of the shoot, so it is never smaller than a finger. The "1,234 / 2,233"
-/// pill beside the bar says where it lands.
+/// track the view covers of the shoot, so it is never smaller than a finger. A small pill left of
+/// the bar names the date of the photos at the top of the view, and follows the thumb up and down.
 fn scroll_handle(app: &mut LccApp, ui: &egui::Ui, area: Rect) {
     if app.ui.modern.menu.is_some() {
         return;
@@ -164,7 +170,7 @@ fn scroll_handle(app: &mut LccApp, ui: &egui::Ui, area: Rect) {
         return;
     }
     let track_h = bottom - top;
-    let thumb_h = ((total - max) / total * track_h).clamp(44.0, track_h);
+    let thumb_h = ((total - max) / total * track_h).clamp(HANDLE_MIN, track_h);
     let span = (track_h - thumb_h).max(1.0);
     let at = (offset / max).clamp(0.0, 1.0) * span;
     // hidden until the view first moves; shown from then on while it moves or the thumb is held
@@ -177,10 +183,10 @@ fn scroll_handle(app: &mut LccApp, ui: &egui::Ui, area: Rect) {
         return;
     }
     let t = Tokens::get(&ctx);
-    let thumb = Rect::from_min_size(pos2(right - 24.0, top + at), vec2(24.0, thumb_h));
-    egui::Area::new(Id::new("modern-scroll-handle")).fixed_pos(pos2(right - 6.0, top)).order(egui::Order::Middle).show(&ctx, |ui| {
-        let (track, _) = ui.allocate_exact_size(vec2(6.0, track_h), Sense::hover());
-        // grab-friendly (24 points) though it draws 6: only while it shows, so a faded handle
+    let thumb = Rect::from_min_size(pos2(right - HANDLE_GRAB, top + at), vec2(HANDLE_GRAB, thumb_h));
+    egui::Area::new(Id::new("modern-scroll-handle")).fixed_pos(pos2(right - HANDLE_BAR, top)).order(egui::Order::Middle).show(&ctx, |ui| {
+        let (track, _) = ui.allocate_exact_size(vec2(HANDLE_BAR, track_h), Sense::hover());
+        // grab-friendly (48 points) though it draws 8: only while it shows, so a faded handle
         // never stands between a swipe and the grid
         let resp = ui.interact(thumb, Id::new("modern-scroll-handle-thumb"), Sense::click_and_drag());
         resp.widget_info(|| egui::WidgetInfo::labeled(WidgetType::Other, true, crate::i18n::tr("Fast Scroll")));
@@ -204,13 +210,23 @@ fn scroll_handle(app: &mut LccApp, ui: &egui::Ui, area: Rect) {
         }
         let a = 1.0 - fade;
         let p = ui.painter();
-        p.rect_filled(track, 3.0, Color32::from_white_alpha((26.0 * a) as u8));
+        p.rect_filled(track, 4.0, Color32::from_white_alpha((26.0 * a) as u8));
         let held = resp.is_pointer_button_down_on();
-        p.rect_filled(
-            Rect::from_min_size(pos2(track.left(), top + at), vec2(6.0, thumb_h)),
-            3.0,
-            if held { t.text } else { Color32::from_white_alpha((150.0 * a) as u8) },
-        );
+        let bar = Rect::from_min_size(pos2(track.left(), top + at), vec2(HANDLE_BAR, thumb_h));
+        p.rect_filled(bar, 4.0, if held { t.text } else { Color32::from_white_alpha((150.0 * a) as u8) });
+        // the date of the photos at the top of the view, in a small pill just left of the bar
+        let date = ctx.data(|d| d.get_temp::<String>(Id::new("modern-grid-scroll-date"))).unwrap_or_default();
+        if !date.is_empty() {
+            let galley = p.layout_no_wrap(date, t.semibold(12.0), t.text.gamma_multiply(a));
+            let size = galley.size() + vec2(20.0, 10.0);
+            let y = (bar.center().y - size.y / 2.0).clamp(top, (bottom - size.y).max(top));
+            let pill = Rect::from_min_size(pos2(bar.left() - 8.0 - size.x, y), size);
+            let layer = egui::LayerId::new(egui::Order::Foreground, Id::new("modern-scroll-date"));
+            let p = ctx.layer_painter(layer);
+            p.rect(pill, size.y / 2.0, t.chrome.gamma_multiply(a), Stroke::new(1.0, t.divider.gamma_multiply(a)), StrokeKind::Inside);
+            p.galley(pill.min + vec2(10.0, 5.0), galley, t.text);
+            register(&ctx, "modern:scrollDate", pill);
+        }
     });
 }
 

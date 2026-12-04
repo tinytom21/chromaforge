@@ -137,7 +137,13 @@ fn the_grid_fast_scroll_handle_appears_and_jumps_to_either_end() {
     // (a request at a time, inside the handle's fade, so it is still there to be grabbed)
     h.request("ui.dragWidget", json!({"id": "grid:scroll", "fx": 0.3, "fy": 0.5, "dy": -60.0, "steps": 6}), T);
     let handle = rect(&h, "modern:scrollHandle").expect("a swipe reveals it");
-    assert!(handle.height() >= 43.5, "the thumb is finger-sized ({handle:?})");
+    assert!(handle.height() >= 63.5, "the thumb is finger-sized ({handle:?})");
+    assert!(handle.width() >= 47.5, "and as wide as a thumb ({handle:?})");
+    // a small date pill left of the bar, level with the thumb, in place of the big position pop-up
+    let pill = rect(&h, "modern:scrollDate").expect("the date label by the handle");
+    assert!(pill.right() < handle.right() - 8.0 && pill.height() < 32.0, "a small pill beside the bar ({pill:?} by {handle:?})");
+    assert!(pill.center().y >= handle.top() - 1.0 && pill.center().y <= handle.bottom() + 1.0, "it follows the thumb ({pill:?} by {handle:?})");
+    assert!(rect(&h, "grid:scrollPosition").is_none(), "the old position pop-up is not drawn on the phone layout");
     // and it is drawn: a bright thumb bar on the grid's right edge (the track's 6 points end at
     // the thumb's right)
     let img = h.paint();
