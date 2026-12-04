@@ -608,3 +608,35 @@ fn pinching_the_grid_changes_the_thumbnail_size_and_selects_nothing() {
     assert!(!h.app.ui.modern.selecting, "and starts no picking");
     assert_eq!(h.app.session.selection.ids, selected, "and picks no photo");
 }
+
+/// A one-finger swipe on the photo at Fit moves to the next or previous photo, a short or
+/// vertical one springs back, and so does a swipe at the first or last photo.
+#[test]
+fn swiping_the_photo_moves_to_the_next_or_previous_photo() {
+    let mut h = develop([360.0, 700.0]);
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
+    assert!(ids.len() >= 3);
+    let active = |h: &Headless| h.app.session.active().map(|p| p.0);
+    assert_eq!(active(&h), Some(ids[0]));
+    let drag = |h: &mut Headless, dx: f64, dy: f64| {
+        let r = ask(h, "ui.dragWidget", json!({"id": "modern:canvas", "fx": 0.5, "fy": 0.4, "dx": dx, "dy": dy, "steps": 8}));
+        assert_eq!(r["ok"], true, "{r}");
+        h.step_until(SETTLE, |h| crate::modern_swipe::offset(&h.view.ctx) == 0.0);
+    };
+    // at the first photo a swipe right has nothing before it
+    drag(&mut h, 200.0, 0.0);
+    assert_eq!(active(&h), Some(ids[0]), "no photo before the first");
+    // short of a quarter of the width: back
+    drag(&mut h, -40.0, 0.0);
+    assert_eq!(active(&h), Some(ids[0]), "a short drag springs back");
+    // mostly vertical: not a swipe
+    drag(&mut h, -60.0, 200.0);
+    assert_eq!(active(&h), Some(ids[0]), "a vertical drag is not a swipe");
+    // left: the next photo
+    drag(&mut h, -220.0, 0.0);
+    assert_eq!(active(&h), Some(ids[1]), "a swipe left is the next photo");
+    // right: back to the first
+    drag(&mut h, 220.0, 0.0);
+    assert_eq!(active(&h), Some(ids[0]), "a swipe right is the previous photo");
+    assert_eq!(h.app.ui.module, ModuleId::Develop);
+}
