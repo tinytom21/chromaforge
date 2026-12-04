@@ -459,6 +459,75 @@ impl GridAnchor {
     }
 }
 
+/// The smallest thumbnail size the grid draws: the desktop's minimum, or the Modern (phone)
+/// layout's, which a pinch reaches ([`crate::state::THUMB_SIZE_MIN_PHONE`]).
+pub(crate) fn thumb_min(app: &LccApp) -> f32 {
+    if crate::modern::on(app) { crate::state::THUMB_SIZE_MIN_PHONE } else { crate::state::THUMB_SIZE_MIN }
+}
+
+/// The thumbnail size a pinch gives: `size` scaled by the pinch's `zoom` (more than 1 = fingers
+/// apart = bigger), kept between `min` and `max`. A zoom that is not a number changes nothing.
+pub(crate) fn pinch_size(size: f32, zoom: f32, min: f32, max: f32) -> f32 {
+    let zoom = if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 };
+    (size.min(max) * zoom).clamp(min, max.max(min))
+}
+
+/// The cell nearest to `p` (layout coordinates): the one it is in, or the closest to it.
+pub(crate) fn pinch_pick(cells: &[Rect], p: egui::Pos2) -> Option<usize> {
+    let dist = |c: &Rect| {
+        let d = vec2((c.left() - p.x).max(0.0).max(p.x - c.right()), (c.top() - p.y).max(0.0).max(p.y - c.bottom()));
+        d.length_sq()
+    };
+    cells.iter().enumerate().filter(|(_, c)| dist(c).is_finite()).min_by(|a, b| dist(a.1).total_cmp(&dist(b.1))).map(|(i, _)| i)
+}
+
+/// The scroll offset that puts the point a pinch holds back where it was on screen, in the layout
+/// that follows the size change: `frac` down `cell` (the cell it was in) sits `view_dy` below the
+/// view's top.
+pub(crate) fn pinch_offset(cell: Rect, frac: f32, view_dy: f32) -> f32 {
+    (cell.top() + frac * cell.height() - view_dy).max(0.0)
+}
+
+/// What a pinch holds in place: the photo under its centre, how far down that photo the centre is
+/// (0 to 1), and how far below the view's top.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PinchHold {
+    photo: PhotoId,
+    frac: f32,
+    view_dy: f32,
+}
+
+/// Two fingers on the Modern layout's grid change the thumbnail size (fingers together: smaller,
+/// more photos), keeping the photo under them where it is. Returns the photo being held while a
+/// pinch that began over `rect` goes on.
+fn pinch_grid(app: &mut LccApp, ui: &egui::Ui, rect: Rect, ids: &[PhotoId]) -> Option<PinchHold> {
+    let key = egui::Id::new("grid-pinch");
+    let touch = if crate::modern::on(app) { ui.input(|i| i.multi_touch()).filter(|t| rect.contains(t.start_pos)) } else { None };
+    let Some(touch) = touch else {
+        ui.data_mut(|d| d.remove::<PinchHold>(key));
+        return None;
+    };
+    let held: Option<PinchHold> = ui.data(|d| d.get_temp(key));
+    let hold = held.or_else(|| {
+        // the layout and the view as last drawn
+        let (_, lay) = app.caches.grid.layout.as_ref()?;
+        let top = app.grid_scroll?;
+        let p = pos2(touch.center_pos.x - rect.left(), touch.center_pos.y - rect.top() + top);
+        let i = pinch_pick(&lay.cells, p)?;
+        let cell = lay.cells.get(i)?;
+        let frac = if cell.height() > 0.0 { ((p.y - cell.top()) / cell.height()).clamp(0.0, 1.0) } else { 0.5 };
+        Some(PinchHold { photo: *ids.get(i)?, frac, view_dy: p.y - top })
+    });
+    if let Some(h) = hold {
+        ui.data_mut(|d| d.insert_temp(key, h));
+    }
+    let size = pinch_size(app.ui.thumb_size, touch.zoom_delta, thumb_min(app), thumb_max(app));
+    if size != app.ui.thumb_size {
+        app.ui.thumb_size = size;
+    }
+    hold
+}
+
 fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let (generation, ids) = app.session.visible_shared();
@@ -558,6 +627,9 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
     }
     let ppp = ui.ctx().pixels_per_point();
     let square = app.ui.view == ViewMode::SquareGrid;
+    // the desktop's minimum applies off the phone layout (a size from the phone, or a settings file)
+    app.ui.thumb_size = app.ui.thumb_size.max(thumb_min(app));
+    let pinch = pinch_grid(app, ui, ui.available_rect_before_wrap(), &ids);
     let target = app.ui.thumb_size.min(thumb_max(app));
     let avail_w = ui.available_width() - 8.0;
     // (the view puts the most recent year first there, whatever the sort)
@@ -645,8 +717,13 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
     let mut viewport_seen = Rect::NOTHING;
     // a click on the grid's empty space (below the last row, or beside a photo) clears the selection
     let mut empty_click = false;
+    // a pinch keeps the photo under the fingers where they are, whatever the size does to the rows
+    let pinch_to = pinch.and_then(|h| {
+        let i = ids.iter().position(|p| *p == h.photo)?;
+        Some(pinch_offset(*lay.cells.get(i)?, h.frac, h.view_dy))
+    });
     if scroll_to.is_none()
-        && let Some(y) = handle_to.or_else(|| last.as_ref().and_then(|a| a.reflow_offset(lay_id, &ids, &lay)))
+        && let Some(y) = handle_to.or(pinch_to).or_else(|| last.as_ref().and_then(|a| a.reflow_offset(lay_id, &ids, &lay)))
     {
         area_ui = area_ui.vertical_scroll_offset(y);
     }
@@ -940,7 +1017,7 @@ fn last_true(n: u32, holds: impl Fn(u32) -> bool) -> u32 {
 pub(crate) fn next_thumb_size(app: &LccApp, up: bool) -> Option<f32> {
     let step = app.caches.grid.step.as_ref()?;
     let current = app.ui.thumb_size;
-    let min = crate::state::THUMB_SIZE_MIN;
+    let min = thumb_min(app);
     let max = thumb_max(app);
     let current = current.min(max);
     if app.ui.view == crate::state::ViewMode::SquareGrid {
@@ -2527,6 +2604,66 @@ mod tests {
         let last = l.cells.last().unwrap();
         assert!(last.right() <= 604.0 + 0.5);
         assert!((l.height - (last.bottom() + 6.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_pinch_scales_the_size_within_the_layouts_range() {
+        // fingers apart: bigger; together: smaller
+        assert!((pinch_size(200.0, 1.1, 45.0, 480.0) - 220.0).abs() < 1e-3);
+        assert!((pinch_size(200.0, 0.5, 45.0, 480.0) - 100.0).abs() < 1e-3);
+        // the phone's range reaches 45 points (about eight columns on 390 points); the desktop's stops at 90
+        assert_eq!(pinch_size(60.0, 0.2, crate::state::THUMB_SIZE_MIN_PHONE, 480.0), 45.0);
+        assert_eq!(pinch_size(100.0, 0.2, crate::state::THUMB_SIZE_MIN, 480.0), 90.0);
+        // and the top: the Photo Grid's cut-off
+        assert_eq!(pinch_size(300.0, 3.0, 45.0, 320.0), 320.0);
+        // a size above the cut-off comes down to it first
+        assert!(pinch_size(480.0, 0.9, 45.0, 320.0) < 320.0);
+        // nonsense changes nothing
+        for z in [f32::NAN, f32::INFINITY, 0.0, -1.0] {
+            assert_eq!(pinch_size(200.0, z, 45.0, 480.0), 200.0, "{z}");
+        }
+    }
+
+    #[test]
+    fn a_pinch_keeps_the_photo_under_the_fingers_where_it_was_on_screen() {
+        let ids: Vec<PhotoId> = (0..400).map(PhotoId).collect();
+        let spans = [(0, 400)];
+        let width = 390.0;
+        let before = layout(&vec![1.0; 400], &spans, width, 130.0, true);
+        // fingers on a point a quarter down a cell in the middle of the view, scrolled 900 down
+        let top = 900.0;
+        let centre = pos2(200.0, 250.0);
+        let p = pos2(centre.x, centre.y + top);
+        let i = pinch_pick(&before.cells, p).expect("a cell");
+        let cell = before.cells[i];
+        assert!(cell.contains(p), "the point is in the cell it picks");
+        let frac = (p.y - cell.top()) / cell.height();
+        let view_dy = p.y - top;
+        for size in [45.0, 70.0, 90.0, 130.0, 200.0, 330.0] {
+            let after = layout(&vec![1.0; 400], &spans, width, size, true);
+            let to = pinch_offset(after.cells[i], frac, view_dy);
+            let c = after.cells[i];
+            let on_screen = c.top() + frac * c.height() - to;
+            assert!((on_screen - centre.y).abs() < 0.01 || to == 0.0, "{size}: the held point stays {on_screen} vs {}", centre.y);
+        }
+        // eight columns at the phone's minimum
+        let small = layout(&vec![1.0; 400], &spans, width, crate::state::THUMB_SIZE_MIN_PHONE, true);
+        let per_row = small.rows.first().map_or(0, |r| r.end - r.start);
+        assert!(per_row >= 8, "{per_row} columns at the phone minimum");
+        // nearest cell outside any cell
+        assert_eq!(pinch_pick(&before.cells, pos2(-50.0, -50.0)), Some(0));
+        assert_eq!(pinch_pick(&[], pos2(0.0, 0.0)), None);
+        assert_eq!(ids.len(), 400);
+    }
+
+    #[test]
+    fn auto_grouping_stays_sensible_at_the_phones_small_sizes() {
+        for size in [45.0, 60.0, 89.0, 100.0] {
+            assert_eq!(resolve_group(GroupBy::Auto, size), GroupBy::Year, "{size}");
+        }
+        assert_eq!(resolve_group(GroupBy::Auto, 120.0), GroupBy::Month);
+        assert_eq!(resolve_group(GroupBy::Auto, 220.0), GroupBy::Day);
+        assert_eq!(resolve_group(GroupBy::Day, 45.0), GroupBy::Day, "a chosen grouping is kept");
     }
 
     #[test]
