@@ -575,6 +575,7 @@ pub(crate) fn center(app: &mut LccApp, ui: &mut egui::Ui, m: &'static dyn module
         return;
     }
     gestures(app, ui, canvas);
+    crate::modern_swipe::update(app, ui, canvas);
     if !app.ui.modern.chrome {
         hint(ui, area);
         return;
