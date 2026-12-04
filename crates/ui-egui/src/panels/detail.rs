@@ -1141,6 +1141,13 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     crate::widgets::announce(&resp, crate::i18n::tr("Photo"));
     let mut target_rect = fit_rect(main_area, display_aspect, app.ui.zoom, native, ppp, app.ui.pan);
     let mut img_rect = animated_rect(ui.ctx(), &mut app.ui.zoom_anim, target_rect);
+    // the Modern layout's swipe to the next or previous photo: the photo follows the finger
+    if crate::modern::on(app) {
+        let swipe = crate::modern_swipe::offset(ui.ctx());
+        if swipe != 0.0 {
+            img_rect = img_rect.translate(vec2(swipe, 0.0));
+        }
+    }
     let in_pane = |pane: Rect, image: Rect| image.translate(pane.center() - main_area.center());
     let mut navigating = false;
     for &view_area in &areas {
