@@ -40,16 +40,25 @@ const fn clamp_to_usize(bytes: u64) -> usize {
     if bytes > usize::MAX as u64 { usize::MAX } else { bytes as usize }
 }
 
+/// The share of the RAM the automatic budget takes (1/n). A phone shares its RAM with the GPU, the
+/// system and the apps kept in the background, and Android's low-memory killer closes the biggest
+/// app when it runs short: a quarter of an 8 GB phone (2 GB of caches, with the GPU's work on top)
+/// got the app killed while browsing. An eighth there.
+#[cfg(target_os = "android")]
+const AUTO_SHARE: usize = 8;
+#[cfg(not(target_os = "android"))]
+const AUTO_SHARE: usize = 4;
+
 /// The budget when it is unknown how much memory the computer has.
 const UNKNOWN_RAM_BUDGET: usize = 3 << 29; // 1.5 GiB
 
-/// The automatic budget for a computer with `ram` bytes: a quarter of it, at most [`AUTO_MAX`] (8 GB → 2 GB,
+/// The automatic budget for a computer with `ram` bytes: a quarter of it ([`AUTO_SHARE`]: an eighth on Android), at most [`AUTO_MAX`] (8 GB → 2 GB,
 /// 32 GB → 8 GB, 64 GB and more → 16 GB). No floor: under a small cgroup limit (128 MiB) a floor above the quarter
 /// would let the caches alone outgrow the limit, and the kernel kills the process (upstream #3072); at least a byte,
 /// since 0 means "not computed yet" to [`budget`].
 pub fn auto_budget(ram: Option<usize>) -> usize {
     match ram {
-        Some(ram) => (ram / 4).clamp(1, AUTO_MAX),
+        Some(ram) => (ram / AUTO_SHARE).clamp(1, AUTO_MAX),
         None => UNKNOWN_RAM_BUDGET,
     }
 }

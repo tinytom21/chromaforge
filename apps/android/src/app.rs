@@ -52,7 +52,8 @@ pub fn main(activity: AndroidApp) {
     let keyboard_host = host.clone();
     let staging_dir = activity.external_data_path().map(|d| d.join(crate::staging::DIR_NAME));
 
-    let options = eframe::NativeOptions { android_app: Some(activity), renderer: eframe::Renderer::Wgpu, ..Default::default() };
+    let mut options = eframe::NativeOptions { android_app: Some(activity), renderer: eframe::Renderer::Wgpu, ..Default::default() };
+    phone_gpu_memory(&mut options.wgpu_options);
     let result = eframe::run_native(
         lcc_brand::DISPLAY_NAME,
         options,
@@ -359,5 +360,18 @@ impl egui::DroppedFile for SharedFile {
     }
     fn bytes(&self) -> Result<Vec<u8>, String> {
         std::fs::read(&self.0).map_err(|e| format!("{}: {e}", self.0.display()))
+    }
+}
+
+/// The window's GPU device reserves memory in small blocks. wgpu's default (`Performance`) takes
+/// 128–256 MiB blocks for each kind of memory used: on a phone, whose GPU shares the RAM, that held
+/// ~400 MB from the first frame and helped the low-memory killer pick the app. `MemoryUsage` takes
+/// 8–64 MiB blocks.
+fn phone_gpu_memory(options: &mut eframe::egui_wgpu::WgpuConfiguration) {
+    use eframe::egui_wgpu::{WgpuSetup, wgpu};
+    if let WgpuSetup::CreateNew(n) = &mut options.wgpu_setup {
+        let default = n.device_descriptor.clone();
+        n.device_descriptor =
+            std::sync::Arc::new(move |adapter| wgpu::DeviceDescriptor { memory_hints: wgpu::MemoryHints::MemoryUsage, ..default(adapter) });
     }
 }
