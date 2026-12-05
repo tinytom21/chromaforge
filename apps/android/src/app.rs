@@ -54,6 +54,7 @@ pub fn main(activity: AndroidApp) {
 
     let mut options = eframe::NativeOptions { android_app: Some(activity), renderer: eframe::Renderer::Wgpu, ..Default::default() };
     phone_gpu_memory(&mut options.wgpu_options);
+    phone_surface(&mut options.wgpu_options);
     let result = eframe::run_native(
         lcc_brand::DISPLAY_NAME,
         options,
@@ -361,6 +362,14 @@ impl egui::DroppedFile for SharedFile {
     fn bytes(&self) -> Result<Vec<u8>, String> {
         std::fs::read(&self.0).map_err(|e| format!("{}: {e}", self.0.display()))
     }
+}
+
+/// One frame in flight: the swapchain queues a single frame ahead of the display (vsync, FIFO) instead
+/// of the high-throughput two. A finger's move was on screen ~39 ms after it happened (a native app:
+/// 11 ms); every queued frame is 8 ms at 120 Hz. This is eframe's own default too, set here so a
+/// change of that default (or of `NativeOptions`) cannot bring the extra frame back unseen.
+fn phone_surface(options: &mut eframe::egui_wgpu::WgpuConfiguration) {
+    options.surface = eframe::egui_wgpu::SurfaceConfig::LOW_LATENCY;
 }
 
 /// The window's GPU device reserves memory in small blocks. wgpu's default (`Performance`) takes

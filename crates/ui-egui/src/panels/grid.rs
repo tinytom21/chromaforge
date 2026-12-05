@@ -722,8 +722,13 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
         let i = ids.iter().position(|p| *p == h.photo)?;
         Some(pinch_offset(*lay.cells.get(i)?, h.frac, h.view_dy))
     });
+    // a finger's scroll goes in before the rows are laid out (see `crate::modern_input::scroll_ahead`)
+    let grid_area_id = ui.make_persistent_id("grid-scroll");
     if scroll_to.is_none()
-        && let Some(y) = handle_to.or(pinch_to).or_else(|| last.as_ref().and_then(|a| a.reflow_offset(lay_id, &ids, &lay)))
+        && let Some(y) = handle_to
+            .or(pinch_to)
+            .or_else(|| last.as_ref().and_then(|a| a.reflow_offset(lay_id, &ids, &lay)))
+            .or_else(|| modern.then(|| crate::modern_input::scroll_ahead(ui.ctx(), grid_area_id, scroll_rect, total_h)).flatten())
     {
         area_ui = area_ui.vertical_scroll_offset(y);
     }

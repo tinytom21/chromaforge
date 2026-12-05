@@ -290,6 +290,29 @@ impl Scroller {
     }
 }
 
+/// A finger's scroll, applied before the content is laid out.
+///
+/// egui's scroll area takes the frame's scroll delta *after* its content is built, so the rows it
+/// draws are where the previous frame left them and the finger's move shows a frame later (8 ms
+/// at 120 Hz, on top of the frame the display holds). This takes the delta out of egui's input and
+/// returns the offset to start the area from this frame (`area`: the scroll area's id, `rect`: where
+/// it is, `content`: its content's height). `None`: no scroll over `rect` this frame (the delta is
+/// left to egui, e.g. a mouse wheel's, which the area takes as before).
+pub fn scroll_ahead(ctx: &egui::Context, area: egui::Id, rect: egui::Rect, content: f32) -> Option<f32> {
+    let (delta, over) = ctx.input(|i| (i.smooth_scroll_delta.y, i.pointer.latest_pos().is_some_and(|p| rect.contains(p))));
+    if delta == 0.0 || !delta.is_finite() || !over || !content.is_finite() {
+        return None;
+    }
+    let state = egui::scroll_area::State::load(ctx, area)?;
+    ctx.input_mut(|i| i.smooth_scroll_delta.y = 0.0);
+    Some(ahead_offset(state.offset.y, delta, content, rect.height()))
+}
+
+/// The offset after the content moved by `delta` (positive: down the page), kept inside the content.
+fn ahead_offset(offset: f32, delta: f32, content: f32, view: f32) -> f32 {
+    (offset - delta).clamp(0.0, (content - view).max(0.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,6 +329,14 @@ mod tests {
 
     fn wheel_y(events: &[Event]) -> f32 {
         events.iter().map(|e| if let Event::MouseWheel { delta, .. } = e { delta.y } else { 0.0 }).sum()
+    }
+
+    #[test]
+    fn a_scroll_ahead_stays_inside_the_content() {
+        assert_eq!(ahead_offset(100.0, -30.0, 1000.0, 400.0), 130.0, "the finger moves up: the content goes down");
+        assert_eq!(ahead_offset(10.0, 30.0, 1000.0, 400.0), 0.0, "not above the top");
+        assert_eq!(ahead_offset(590.0, -30.0, 1000.0, 400.0), 600.0, "not below the end");
+        assert_eq!(ahead_offset(5.0, -30.0, 100.0, 400.0), 0.0, "content shorter than the view");
     }
 
     #[test]
