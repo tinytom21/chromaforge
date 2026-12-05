@@ -95,7 +95,9 @@ pub(crate) fn total_ram() -> Option<usize> {
 }
 
 fn read_total_ram() -> Option<usize> {
-    #[cfg(target_os = "linux")]
+    // (Android is not `target_os = "linux"`: its memory was "unknown" and the automatic budget the
+    // 1.5 GiB of an unknown computer, 1,536 MB on a 7 GB phone)
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         lcc_sysmem::effective_total().map(|b| usize::try_from(b).unwrap_or(usize::MAX))
     }
@@ -121,7 +123,7 @@ fn read_total_ram() -> Option<usize> {
             .ok()?;
         String::from_utf8_lossy(&out.stdout).trim().parse().ok()
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "freebsd", windows)))]
     {
         None
     }
