@@ -17,6 +17,9 @@
 //! - `tex`: the renderer's textures by kind, `count/MB` of RGBA8 (`+NMB` when it also keeps a CPU copy of the
 //!   pixels), `tiles` the zoomed views' tiles; `tilecache` its bytes/budget; `stage` the stage caches
 //!   (count, CPU MB, GPU MB); `egui` the texture manager's count/MB (all textures egui holds, `w*h*bytes`);
+//! - `lim`: the limits the budget gives the parts ([`lcc_engine::memory::Shares`]): the GPU pool's (`pool`, in force on
+//!   the editing card), the stage caches' (`stage` MB x the factor for the open photo's views), the tiles' bytes and
+//!   most per view, the grid's kept thumbnails, the render workers and the idle trim's delay;
 //! - `jobs`: render jobs queued, in flight (queued or running), running on a worker, workers alive;
 //! - `ui`: the view, the zoom in percent and the active photo's pixels.
 
@@ -162,6 +165,19 @@ impl LccApp {
                 let (n, bytes) = tm.allocated().fold((0usize, 0usize), |(n, b), (_, meta)| (n + 1, b + meta.bytes_used()));
                 format!("{n}/{}", mb(bytes))
             },
+        );
+        let l = lcc_engine::memory::limits();
+        let _ = write!(
+            o,
+            "lim[pool={} stage={}x{} tiles={}/{} thumbs={} workers={} idle={}ms] ",
+            mb(lcc_engine::gpu::pool_limit()),
+            mb(self.renderer.stage_budget()),
+            l.stage_hard_factor,
+            mb(self.renderer.tiles.budget()),
+            l.max_tiles,
+            l.kept_thumbs,
+            l.workers,
+            crate::render::idle_trim().as_millis()
         );
         let _ = write!(o, "jobs[queued={} inflight={} running={} workers={}] ", r.queued, r.in_flight, r.running, r.workers);
 

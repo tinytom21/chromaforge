@@ -40,7 +40,9 @@ use crate::widgets::register;
 /// How many grid thumbnail textures stay in memory once they scroll away (the ones on screen always do): a
 /// phone's grid is three cells wide, so a screen holds about thirty, and each is up to 512 × 340 px of
 /// RGBA (0.7 MB): 600 of them were 400 MB of a phone's memory.
-const KEPT_THUMBS: usize = if cfg!(target_os = "android") { 240 } else { 600 };
+fn kept_thumbs() -> usize {
+    lcc_engine::memory::limits().kept_thumbs
+}
 
 /// Thumbnail render size (pixels, long edge) for a cell of `pts` points.
 fn thumb_px(pts: f32, ppp: f32) -> usize {
@@ -841,7 +843,7 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
         });
     }
     app.caches.grid_stats.cells_visited += visited;
-    app.renderer.evict_thumbs(&visible_ids, KEPT_THUMBS);
+    app.renderer.evict_thumbs(&visible_ids, kept_thumbs());
     let _ = (Color32::BLACK, StrokeKind::Inside, Stroke::NONE);
 }
 

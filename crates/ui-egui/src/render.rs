@@ -364,10 +364,12 @@ pub(crate) fn color_image(img: &lcc_raster::Rgba8) -> egui::ColorImage {
     egui::ColorImage { size: [img.width, img.height], source_size: egui::vec2(img.width as f32, img.height as f32), pixels }
 }
 
-/// How far over the budget the open photo's window and before caches may run before they are cut
-/// (on a phone, where the budget is smaller to begin with, twice: four times an eighth of 7 GB was
-/// 220 MB of float planes the loupe's caches could hold besides the budget's own).
-const HARD_FACTOR: usize = if cfg!(target_os = "android") { 2 } else { 4 };
+/// How far over the stage budget the open photo's window and before caches may run before they are
+/// cut: 4 times on a computer, twice on a phone, where four times an eighth of 7 GB was 220 MB of
+/// float planes the loupe's caches could hold besides the budget's own ([`lcc_engine::memory::Shares`]).
+fn hard_factor() -> usize {
+    lcc_engine::memory::shares(0, lcc_engine::memory::COMPACT).stage_hard_factor
+}
 
 /// Which stage caches to clear, in order, so that the rest fit `budget` bytes.
 ///
@@ -375,7 +377,7 @@ const HARD_FACTOR: usize = if cfg!(target_os = "android") { 2 } else { 4 };
 /// compare, second window, background work). The open photo's own views are what a slider drag
 /// reuses on every tick, and a cache cleared every frame is rebuilt every frame (a drag on a
 /// 2800 px canvas got 3.6x slower), so they stay — counted and reported — up to
-/// [`HARD_FACTOR`] times the budget; past that (a runaway: 8:1 on a huge canvas, both sides of
+/// [`hard_factor`] times the budget; past that (a runaway: 8:1 on a huge canvas, both sides of
 /// Before/After) the before side's and the zoom window's go, the before side first. The
 /// whole-frame view's cache is never named. Empty caches are never named.
 ///
@@ -415,7 +417,7 @@ pub(crate) fn stage_trim_order(sizes: &[(Slot, usize)], budget: usize) -> Vec<Sl
         held = held.saturating_sub(bytes);
         out.push(slot);
     }
-    let hard = budget.saturating_mul(HARD_FACTOR);
+    let hard = budget.saturating_mul(hard_factor());
     let mut views: Vec<(Slot, usize, u8)> = sizes.iter().filter_map(|(s, b)| view_rank(*s).filter(|_| *b > 0).map(|r| (*s, *b, r))).collect();
     views.sort_by_key(|(_, _, r)| *r);
     for (slot, bytes, _) in views {
@@ -445,12 +447,6 @@ pub(crate) fn stage_trim_order(sizes: &[(Slot, usize)], budget: usize) -> Vec<Sl
     }
     out
 }
-
-/// The share of the memory budget the per-view stage caches (the loupe's, the zoom window's, the
-/// before / hover renders') may hold together before the idle ones are cleared (see
-/// [`stage_trim_order`] for the open photo's own): they are the decoded-image sized buffers that the
-/// engine's own caches do not count.
-const STAGE_BUDGET_SHARE: usize = if cfg!(target_os = "android") { 8 } else { 4 };
 
 /// Variant thumbnails kept as textures (LRU), when nothing asks for more.
 pub const VARIANT_TEXTURES: usize = 96;
@@ -641,7 +637,16 @@ pub const FULL_SOURCE_PREFETCH: u8 = 2;
 
 /// After this long without renders the GPU renderer's pool of recycled buffers is freed.
 #[cfg(not(target_arch = "wasm32"))]
-const IDLE_TRIM: std::time::Duration = std::time::Duration::from_secs(3);
+/// On a phone, whose GPU buffers are RAM the system wants back, a second and a half: its memory
+/// log showed 820 MB of idle pool, and the next render of a pinch-zoom reallocates in moments.
+const IDLE_TRIM: std::time::Duration =
+    if cfg!(target_os = "android") { std::time::Duration::from_millis(1500) } else { std::time::Duration::from_secs(3) };
+
+/// [`IDLE_TRIM`], for the memory log.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn idle_trim() -> std::time::Duration {
+    IDLE_TRIM
+}
 
 /// What [`Renderer::trim_when_idle`] reads and does on the GPU: batch renders running, bytes of
 /// recycled buffers pooled (both cards), and the trim itself.
@@ -662,15 +667,18 @@ impl Slot {
 
 impl Default for Renderer {
     fn default() -> Self {
-        let threads = if cfg!(target_arch = "wasm32") { 0 } else { JobPool::<Slot, Finished>::default_threads().min(MAX_WORKERS) };
+        let threads =
+            if cfg!(target_arch = "wasm32") { 0 } else { JobPool::<Slot, Finished>::default_threads().min(lcc_engine::memory::limits().workers) };
         Self::with_worker_threads(threads)
     }
 }
 
-/// The most render workers: each holds a photo's worth of float planes while it renders (a window
-/// of a big photo, 100 MB and up), so a phone's eight cores would keep six of them at once, a
-/// few times what its memory has room for. Three there.
-pub const MAX_WORKERS: usize = if cfg!(target_os = "android") { 3 } else { 6 };
+/// The most render workers whatever the memory. Each holds a photo's worth of float planes while it
+/// renders (a window of a big photo, 100 MB and up), so a phone's eight cores would keep six of them
+/// at once, a few times what its memory has room for: [`Renderer::default`] takes the fewer of the
+/// cores' and the budget's ([`lcc_engine::memory::Shares::workers`]: a phone's budget over 256 MB,
+/// 3 on a 7 GB one).
+pub const MAX_WORKERS: usize = 6;
 
 /// The grid thumbnail textures kept when the app goes to the background ([`Renderer::trim_memory`]).
 pub const HIDDEN_THUMBS: usize = 48;
@@ -2434,11 +2442,13 @@ impl Renderer {
         if let Some(b) = self.stage_budget_override {
             return b;
         }
-        lcc_engine::memory::budget() / STAGE_BUDGET_SHARE
+        lcc_engine::memory::limits().stage_cache
     }
 
     /// Clear stage caches, least useful first, until what they hold fits [`Self::stage_budget`].
     fn trim_stages(&mut self) {
+        // (the tiles' share follows the budget when a person sets another one)
+        self.tiles.set_budget(crate::region::tile_budget());
         let sizes: Vec<(Slot, usize)> = self.stages.iter().map(|(slot, c)| (*slot, c.bytes() + lcc_engine::gpu::stage_bytes(c))).collect();
         for slot in stage_trim_order(&sizes, self.stage_budget()) {
             if let Some(c) = self.stages.get(&slot) {
