@@ -142,8 +142,9 @@ build does about it:
   decode gate and the GPU's buffer pool. These are the caches the engine counts. Not counted by them, and sized
   separately: the zoomed view's tiles (`region::TILE_BUDGET`: 128 MiB, at most 24 tiles and windows of 3072 px, against
   384 MiB, 64 and 6144 elsewhere), the per-view stage caches (an eighth of the budget, cut at twice that, not a quarter
-  and four times) and the render workers (three, not six: each holds float planes the size of the window it renders,
-  100 MB and up).
+  and four times), the grid's thumbnail textures (240 kept off screen, not 600; a cell draws a 256, 384 or 512 px
+  render of its own, never the synced thumbnail at its size) and the render workers (three, not six: each holds float
+  planes the size of the window it renders, 100 MB and up).
 - **Memory pressure**: the activity forwards `onTrimMemory` and `onLowMemory` (`nativeTrim`, `lcc_android_host::trim`).
   At once, on the activity's thread: the GPU's recycled buffers are freed and the allocator hands its free pages back
   (`mallopt(M_PURGE_ALL)` through `lcc_sysmem`). In the next frame (`LccApp::trim_memory`): the zoomed views' tiles and

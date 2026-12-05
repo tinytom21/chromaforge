@@ -37,6 +37,11 @@ use crate::state::ViewMode;
 use crate::theme::Tokens;
 use crate::widgets::register;
 
+/// How many grid thumbnail textures stay in memory once they scroll away (the ones on screen always do): a
+/// phone's grid is three cells wide, so a screen holds about thirty, and each is up to 512 × 340 px of
+/// RGBA (0.7 MB): 600 of them were 400 MB of a phone's memory.
+const KEPT_THUMBS: usize = if cfg!(target_os = "android") { 240 } else { 600 };
+
 /// Thumbnail render size (pixels, long edge) for a cell of `pts` points.
 fn thumb_px(pts: f32, ppp: f32) -> usize {
     let px = (pts * ppp).ceil() as usize;
@@ -836,7 +841,7 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
         });
     }
     app.caches.grid_stats.cells_visited += visited;
-    app.renderer.evict_thumbs(&visible_ids, 600);
+    app.renderer.evict_thumbs(&visible_ids, KEPT_THUMBS);
     let _ = (Color32::BLACK, StrokeKind::Inside, Stroke::NONE);
 }
 
@@ -2526,6 +2531,18 @@ fn quick_collection_item(app: &mut LccApp, ui: &mut egui::Ui) {
 
 #[cfg(test)]
 mod tests {
+    /// A cell draws from a render of its own size (the nearest of 256, 384 and 512 px above what it
+    /// covers on the screen), never from the 1024 px a thumbnail used to be sent at: a phone's cell
+    /// (about 128 points at 2.8 pixels to the point) is a 384 px picture.
+    #[test]
+    fn a_cell_asks_for_a_picture_of_about_its_own_size() {
+        assert_eq!(super::thumb_px(128.0, 2.8125), 384);
+        assert_eq!(super::thumb_px(90.0, 2.8125), 256);
+        assert_eq!(super::thumb_px(190.0, 2.8125), 512, "two columns");
+        assert_eq!(super::thumb_px(2000.0, 3.0), 512, "never more than 512");
+        assert!(super::thumb_px(128.0, 2.8125) <= 512);
+    }
+
     #[test]
     fn the_exposure_line_names_the_parts_a_file_has() {
         let mut m = lcc_catalog::Meta { shutter: "1/250".into(), aperture: Some(2.8), iso: Some(400), focal_mm: Some(85.0), ..Default::default() };
