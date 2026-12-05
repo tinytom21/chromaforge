@@ -242,6 +242,23 @@ pub struct WindowGeom {
 /// nothing in the edit, so C on and off shows the kept render at once instead of rendering again).
 pub const KEPT_VIEWS: usize = 2;
 
+/// The kinds of texture [`Renderer::memlog_stats`] counts apart.
+pub const MEMLOG_KINDS: [&str; 9] = ["thumb", "main", "window", "preview", "quickfull", "quickahead", "compare", "other", "tiles"];
+
+/// [`Renderer::memlog_stats`]'s answer.
+pub struct MemLogStats {
+    /// Per kind ([`MEMLOG_KINDS`]): textures, their bytes, bytes of CPU copies of their pixels.
+    pub kinds: [[usize; 3]; MEMLOG_KINDS.len()],
+    /// The zoomed views' tile cache: tiles, bytes, budget.
+    pub tile_cache: (usize, usize, usize),
+    /// Stage caches: count, CPU bytes, GPU bytes.
+    pub stages: (usize, usize, usize),
+    pub queued: usize,
+    pub in_flight: usize,
+    pub running: usize,
+    pub workers: usize,
+}
+
 pub struct Tex {
     pub key: u64,
     pub photo: PhotoId,
@@ -2442,6 +2459,47 @@ impl Renderer {
             "textures": {"count": self.textures.len(), "bytes": tex, "cpuCopyBytes": copies},
             "tiles": {"count": self.tiles.len(), "bytes": self.tiles.bytes(), "budgetBytes": self.tiles.budget()},
         })
+    }
+
+    /// For the memory log ([`crate::memlog`]): the textures by kind of slot (count, bytes as RGBA8, bytes of CPU-side
+    /// pixel copies; the kinds are [`MEMLOG_KINDS`], the last the tiles of the zoomed views), the stage caches
+    /// (count, CPU bytes, GPU bytes), the render jobs queued, in flight and running on a worker, and the workers alive.
+    pub fn memlog_stats(&self) -> MemLogStats {
+        let mut kinds = [[0usize; 3]; MEMLOG_KINDS.len()];
+        for (slot, t) in &self.textures {
+            let k = match slot {
+                Slot::Thumb(_) | Slot::ThumbQuick(_) => 0,
+                Slot::Main => 1,
+                Slot::Window(_) => 2,
+                Slot::Preview => 3,
+                Slot::QuickFull => 4,
+                Slot::QuickAhead(_) => 5,
+                Slot::Before | Slot::Compare(_) | Slot::Second | Slot::Hover => 6,
+                _ => 7,
+            };
+            let copy = t.pixels.as_ref().map_or(0, |p| p.pixels.len() * 4);
+            if let Some(c) = kinds.get_mut(k) {
+                *c = [c[0] + 1, c[1] + t.size[0] * t.size[1] * 4, c[2] + copy];
+            }
+        }
+        if let Some(c) = kinds.last_mut() {
+            for t in self.tiles.values() {
+                *c = [c[0] + 1, c[1] + t.size[0] * t.size[1] * 4, c[2] + t.pixels.as_ref().map_or(0, |p| p.pixels.len() * 4)];
+            }
+        }
+        MemLogStats {
+            kinds,
+            tile_cache: (self.tiles.len(), self.tiles.bytes(), self.tiles.budget()),
+            stages: (
+                self.stages.len(),
+                self.stages.values().map(|s| s.bytes()).sum(),
+                self.stages.values().map(|s| lcc_engine::gpu::stage_bytes(s)).sum(),
+            ),
+            queued: self.queued(),
+            in_flight: self.in_flight(),
+            running: self.pool.busy(),
+            workers: self.pool.live_workers(),
+        }
     }
 
     /// CPU copies of the current textures by id (see [`Self::keep_pixels`]); a view drawn straight

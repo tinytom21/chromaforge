@@ -14,8 +14,40 @@ use crate::prefs;
 /// How long closing waits for renders that are running (as on the desktop).
 const EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// The tag of the memory diagnostic log's lines in logcat (`adb logcat -s lcc-mem`): the target
+/// `lcc_ui_egui::memlog` logs under.
+const MEMLOG_TAG: &str = "lcc-mem";
+
+/// Logcat gets everything under the app's own tag, and the memory diagnostic log (target
+/// [`MEMLOG_TAG`]) under a tag of its own, so it can be read alone.
+struct Logger {
+    app: android_logger::AndroidLogger,
+    mem: android_logger::AndroidLogger,
+}
+
+impl log::Log for Logger {
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        if m.target() == MEMLOG_TAG { self.mem.enabled(m) } else { self.app.enabled(m) }
+    }
+    fn log(&self, r: &log::Record) {
+        if r.target() == MEMLOG_TAG { self.mem.log(r) } else { self.app.log(r) }
+    }
+    fn flush(&self) {}
+}
+
+fn init_logging() {
+    let config = |tag: &'static str| android_logger::Config::default().with_max_level(log::LevelFilter::Info).with_tag(tag);
+    let logger: &'static Logger = Box::leak(Box::new(Logger {
+        app: android_logger::AndroidLogger::new(config(lcc_brand::BINARY)),
+        mem: android_logger::AndroidLogger::new(config(MEMLOG_TAG)),
+    }));
+    if log::set_logger(logger).is_ok() {
+        log::set_max_level(log::LevelFilter::Info);
+    }
+}
+
 pub fn main(activity: AndroidApp) {
-    android_logger::init_once(android_logger::Config::default().with_max_level(log::LevelFilter::Info).with_tag(lcc_brand::BINARY));
+    init_logging();
     let internal = activity.internal_data_path();
     let external = activity.external_data_path();
     let Some(config_root) = internal.clone().or_else(|| external.clone()) else {

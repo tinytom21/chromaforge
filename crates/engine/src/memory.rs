@@ -859,6 +859,16 @@ impl crate::Session {
         }
     }
 
+    /// The biggest decoded source held (width, height, bytes), for the diagnostic log.
+    pub fn largest_source(&self) -> Option<(usize, usize, usize)> {
+        self.media.largest_source()
+    }
+
+    /// Whether the background preview build is running.
+    pub fn preview_build_running(&self) -> bool {
+        self.preview_build.as_ref().is_some_and(|b| b.running())
+    }
+
     /// Set the memory budget (bytes; process-wide) and apply this session's cache share.
     pub fn set_memory_budget(&mut self, bytes: usize) -> usize {
         let b = set_budget(bytes.min(max_budget()));

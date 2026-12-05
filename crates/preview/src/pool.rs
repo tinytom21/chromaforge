@@ -291,6 +291,11 @@ impl<S: Copy + Eq + Hash + Send + 'static, R: Send + 'static> JobPool<S, R> {
         self.shared.queue.lock().map(|q| q.len()).unwrap_or(0)
     }
 
+    /// Jobs running on workers now.
+    pub fn busy(&self) -> usize {
+        self.shared.busy.lock().map(|b| b.len()).unwrap_or(0)
+    }
+
     /// Is a job for `slot` queued?
     pub fn is_queued(&self, slot: S) -> bool {
         self.shared.queue.lock().map(|q| q.iter().any(|e| e.slot == slot)).unwrap_or(false)

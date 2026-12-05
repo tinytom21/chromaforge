@@ -60,6 +60,19 @@ pub fn release_free_memory() -> usize {
     }
 }
 
+/// The allocator's own count of bytes in use by the program and of free bytes it holds on to
+/// (bionic's `mallinfo`: `uordblks`, `fordblks`), for the memory diagnostic log. `None` off Android.
+pub fn malloc_usage() -> Option<(u64, u64)> {
+    #[cfg(target_os = "android")]
+    {
+        Some(bionic::usage())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        None
+    }
+}
+
 /// Flush `file` to the storage device with a plain `fsync`. On macOS that is the libSystem call
 /// (std's `sync_all` is `F_FULLFSYNC`, which some volumes refuse); elsewhere it is `sync_all`.
 pub fn fsync(file: &std::fs::File) -> std::io::Result<()> {
@@ -202,6 +215,30 @@ mod bionic {
         /// bionic malloc: set an allocator option. Returns 1 when the option was taken, 0 when it
         /// is unknown to this Android or the allocator in use.
         fn mallopt(param: c_int, value: c_int) -> c_int;
+        /// bionic malloc: the allocator's statistics.
+        fn mallinfo() -> MallInfo;
+    }
+
+    /// bionic malloc.h `struct mallinfo`: every field a `size_t`.
+    #[repr(C)]
+    struct MallInfo {
+        arena: usize,
+        ordblks: usize,
+        smblks: usize,
+        hblks: usize,
+        hblkhd: usize,
+        usmblks: usize,
+        fsmblks: usize,
+        uordblks: usize,
+        fordblks: usize,
+        keepcost: usize,
+    }
+
+    /// Bytes in use by the program (`uordblks`) and free bytes the allocator holds (`fordblks`).
+    pub fn usage() -> (u64, u64) {
+        // SAFETY: `mallinfo` takes nothing and returns a plain struct of integers by value.
+        let m = unsafe { mallinfo() };
+        (m.uordblks as u64, m.fordblks as u64)
     }
 
     /// Nice the calling thread to [`BACKGROUND_NICE`]. Whether it took.

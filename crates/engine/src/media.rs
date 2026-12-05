@@ -1142,6 +1142,16 @@ impl MediaCache {
         (Usage::new(self.thumbs.len(), self.thumbs.cost()), previews, full)
     }
 
+    /// The biggest decoded source held (preview or full size): width, height and its cache cost in bytes.
+    pub fn largest_source(&self) -> Option<(usize, usize, usize)> {
+        self.previews
+            .iter()
+            .map(|e| &e.1)
+            .chain(self.full.iter().map(|e| &e.1))
+            .map(|d| (d.image.width, d.image.height, d.bytes()))
+            .max_by_key(|t| t.2)
+    }
+
     /// What a render of photo `id` with settings `s` adds to its identity for the denoised picture it will use: 0 unless
     /// it uses one (the Denoise amount is above 0 and the photo has a cached denoised picture).
     pub fn denoise_salt(&self, id: PhotoId, s: &DevelopSettings) -> u64 {

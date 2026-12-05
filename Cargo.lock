@@ -5739,6 +5739,7 @@ dependencies = [
  "lcc-slideshow",
  "lcc-surface",
  "lcc-sync",
+ "lcc-sysmem",
  "lcc-testkit",
  "lcc-text",
  "lcc-tiff",

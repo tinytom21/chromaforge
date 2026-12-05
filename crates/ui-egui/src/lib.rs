@@ -92,6 +92,7 @@ pub mod lrc_menus;
 pub mod machine_test;
 pub mod map;
 mod mask_thumbs;
+mod memlog;
 mod memories_bar;
 mod menu_choices;
 pub mod menu_level;
@@ -1017,6 +1018,8 @@ pub struct LccApp {
     pub services: Services,
     pub renderer: render::Renderer,
     pub perf: Perf,
+    /// The memory diagnostic log ([`memlog`]).
+    memlog: memlog::MemLog,
     /// The window's focus and visibility changes, timed (issue #1188).
     pub focus_watch: focus_watch::FocusWatch,
     /// What this frame ran (commands, control requests, slow panels), for [`SlowFrame`]: at most
@@ -1500,6 +1503,7 @@ impl LccApp {
             services,
             renderer: render::Renderer::default(),
             perf: Perf::default(),
+            memlog: Default::default(),
             focus_watch: focus_watch::FocusWatch::default(),
             frame_log: Vec::new(),
             slowest_frame: None,
@@ -3463,6 +3467,7 @@ impl LccApp {
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         i18n::set_language(self.ui.language);
         let ctx = ui.ctx().clone();
+        self.memlog_tick(&ctx);
         widgets::sync_section_folds(&ctx, &mut self.ui.section_open);
         shortcuts::set_active(self.ui.settings.keymap_set);
         motion::set(&ctx, self.ui.settings.reduce_motion);

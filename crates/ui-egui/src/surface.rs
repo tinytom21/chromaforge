@@ -266,7 +266,7 @@ pub fn value(app: &LccApp, target: &str) -> Option<f64> {
 }
 
 /// The loupe's zoom in percent (a fitted photo: what fitting gives).
-fn zoom_percent(app: &LccApp) -> f64 {
+pub(crate) fn zoom_percent(app: &LccApp) -> f64 {
     match app.ui.zoom {
         Zoom::Percent(p) if p.is_finite() => f64::from(p),
         _ => {
