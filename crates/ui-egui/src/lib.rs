@@ -99,6 +99,7 @@ pub mod menus;
 pub mod merge;
 pub mod modern;
 mod modern_dock;
+mod modern_fling;
 mod modern_input;
 mod modern_library;
 mod modern_menu;
