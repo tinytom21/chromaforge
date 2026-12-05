@@ -749,6 +749,16 @@ pub(crate) fn pool_limit(limit: u64, vram: Option<u64>, share: u64) -> u64 {
     }
 }
 
+/// Whether this adapter's memory is the computer's own RAM: its buffers are taken from the same
+/// memory as the app's caches, the system and every other app. A phone always (Adreno, Mali and the
+/// rest map system memory; Vulkan reports its "device-local" heap as about the whole RAM: 7 GB on
+/// the 7 GB S23, which with a share of 1/3 let the pool keep 2.3 GB, 820 MB of it idle), and on a
+/// desktop an integrated GPU or a software one (wgpu's `IntegratedGpu` and `Cpu`; Apple silicon is
+/// the first). A discrete card has memory of its own, whose size says what its pool may hold.
+pub(crate) fn shares_system_memory(info: &wgpu::AdapterInfo) -> bool {
+    cfg!(target_os = "android") || matches!(info.device_type, wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::Cpu)
+}
+
 /// Device buffers held by the renderer (bytes).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GpuMemory {
@@ -791,6 +801,9 @@ pub struct Gpu {
     pub generation: u64,
     /// The adapter's own memory (bytes), when its backend tells ([`lcc_gpumem::adapter_memory`]).
     pub vram: Option<u64>,
+    /// The adapter's memory is the system's ([`shares_system_memory`]): its pool never grows past
+    /// the app's limit for the card's size.
+    pub unified: bool,
     /// This device is lost: wgpu's `poll` panics from then on, so [`Gpu::poll`] stops calling it.
     /// Other failures leave the device usable for releasing its buffers.
     lost: Arc<AtomicBool>,
@@ -1067,6 +1080,7 @@ impl Gpu {
             max_buffer >> 20,
             if window { ", the window's device" } else { "" }
         );
+        let unified = shares_system_memory(&info);
         Ok(Gpu {
             device,
             queue,
@@ -1079,6 +1093,7 @@ impl Gpu {
             max_groups: limits.max_compute_workgroups_per_dimension,
             generation,
             vram,
+            unified,
             lost,
             device_error,
             window,
@@ -1155,8 +1170,15 @@ impl Gpu {
             }
         }
         if added {
-            self.trim(pool_limit(POOL_LIMIT.load(Ordering::Relaxed), self.vram, POOL_VRAM_SHARE.load(Ordering::Relaxed)));
+            self.trim(self.pool_limit());
         }
+    }
+
+    /// The most bytes this device keeps pooled while it works ([`pool_limit`]): the app's limit,
+    /// and on a card with memory of its own a share of that too (never on unified memory).
+    pub fn pool_limit(&self) -> u64 {
+        let own_memory = if self.unified { None } else { self.vram };
+        pool_limit(POOL_LIMIT.load(Ordering::Relaxed), own_memory, POOL_VRAM_SHARE.load(Ordering::Relaxed))
     }
 
     /// Free pooled buffers (oldest first) until at most `keep` bytes stay pooled; emptying the pool
@@ -1905,6 +1927,15 @@ mod tests {
         assert_eq!(super::pool_limit(2 * gib, None, 3), 2 * gib);
         assert_eq!(super::pool_limit(2 * gib, Some(12 * gib), 0), 2 * gib, "no share: the limit");
         assert_eq!(super::pool_limit(0, Some(u64::MAX), 3), u64::MAX / 3, "no overflow");
+    }
+
+    /// Memory shared with the system is not "VRAM": a phone, an integrated or software adapter.
+    #[test]
+    fn unified_memory_is_told_from_a_cards_own() {
+        let info = |device_type| wgpu::AdapterInfo { device_type, ..wgpu::AdapterInfo::new(wgpu::DeviceType::Other, wgpu::Backend::Vulkan) };
+        assert!(super::shares_system_memory(&info(wgpu::DeviceType::IntegratedGpu)));
+        assert!(super::shares_system_memory(&info(wgpu::DeviceType::Cpu)));
+        assert_eq!(super::shares_system_memory(&info(wgpu::DeviceType::DiscreteGpu)), cfg!(target_os = "android"));
     }
 
     /// The staging pools take the smallest buffer that fits with at most 25 % to spare, and hold

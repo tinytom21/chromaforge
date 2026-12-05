@@ -1484,6 +1484,19 @@ pub fn set_pool_limit(bytes: u64) {
     let _ = bytes;
 }
 
+/// The most bytes the editing card keeps pooled while it works now (what [`set_pool_limit`] and the
+/// card's own memory allow; on unified memory the limit alone), or the limit before a card exists.
+pub fn pool_limit() -> u64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        existing_device().map_or_else(|| ctx::POOL_LIMIT.load(Ordering::Relaxed), |g| g.pool_limit())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        0
+    }
+}
+
 /// Free recycled buffers until at most `keep` bytes stay pooled on each card (e.g. when the app
 /// goes idle): the editing card's and the second card's pools. (Only the editing card's was
 /// trimmed: after a two-card export or 1:1 build the second card kept its pool, up to the pool
