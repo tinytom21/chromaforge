@@ -646,3 +646,73 @@ fn swiping_the_photo_moves_to_the_next_or_previous_photo() {
     assert_eq!(active(&h), Some(ids[0]), "a swipe right is the previous photo");
     assert_eq!(h.app.ui.module, ModuleId::Develop);
 }
+
+/// The photo is under the finger the frame it moves in, one to one (not a frame behind, not a share
+/// of the way), the next photo moves in beside it, and lifting past a third of the width pages on
+/// from where the finger left it, settling in place; short of a third it springs back.
+#[test]
+fn the_photo_follows_the_finger_one_to_one_and_pages_on_from_where_it_was_left() {
+    let mut h = develop([360.0, 700.0]);
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
+    let active = |h: &Headless| h.app.session.active().map(|p| p.0);
+    let canvas = rect(&h, "modern:canvas").expect("the photo's pane");
+    let start = egui::pos2(canvas.center().x + 100.0, canvas.center().y);
+    let fit_x = h.app.image_rect.expect("the photo is drawn").center().x;
+    let touch = |phase: egui::TouchPhase, pos: egui::Pos2| egui::Event::Touch {
+        device_id: egui::TouchDeviceId(0),
+        id: egui::TouchId(1),
+        phase,
+        pos,
+        force: None,
+    };
+    let button = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    let drag_to = |h: &mut Headless, travel: f32, frames: u32| {
+        h.events.push(touch(egui::TouchPhase::Start, start));
+        h.events.push(egui::Event::PointerMoved(start));
+        h.events.push(button(start, true));
+        h.step();
+        let mut drawn = Vec::new();
+        for i in 1..=frames {
+            let to = start - egui::vec2(travel * i as f32 / frames as f32, 0.0);
+            h.events.push(touch(egui::TouchPhase::Move, to));
+            h.events.push(egui::Event::PointerMoved(to));
+            h.step();
+            drawn.push((start.x - to.x, fit_x - h.app.image_rect.expect("drawn").center().x));
+        }
+        drawn
+    };
+    let lift = |h: &mut Headless, at: f32| {
+        let pos = start - egui::vec2(at, 0.0);
+        h.events.push(touch(egui::TouchPhase::End, pos));
+        h.events.push(button(pos, false));
+        h.events.push(egui::Event::PointerGone);
+        h.step();
+    };
+    // 130 points of 360: past a third; the photo is where the finger is in every frame
+    let drawn = drag_to(&mut h, 130.0, 10);
+    // (inside the slop the finger may still be a tap: the photo waits for it to be a swipe)
+    for (finger, photo) in drawn.iter().filter(|(f, _)| *f >= crate::modern_input::SLOP) {
+        assert!((finger - photo).abs() < 0.6, "the photo moved {photo} for a finger that moved {finger}: {drawn:?}");
+    }
+    assert_eq!(active(&h), Some(ids[0]), "still the first photo while the finger is down");
+    lift(&mut h, 130.0);
+    assert_eq!(active(&h), Some(ids[1]), "past a third of the width: the next photo");
+    let offset = crate::modern_swipe::offset(&h.view.ctx);
+    // the next photo is where it was drawn beside the old one: 130 left of its place, a width and a gap away
+    let expect = -130.0 + 360.0 + crate::modern_swipe::GAP;
+    // (less what the frame's own settling took off it)
+    assert!((0.65 * expect..=expect).contains(&offset), "the new photo starts from where its neighbour was: {offset} against {expect}");
+    h.step_until(SETTLE, |h| crate::modern_swipe::offset(&h.view.ctx) == 0.0);
+    // 100 points, slowly: short of a third
+    let drawn = drag_to(&mut h, 100.0, 24);
+    assert!(drawn.iter().filter(|(f, _)| *f >= crate::modern_input::SLOP).all(|(f, p)| (f - p).abs() < 0.6), "{drawn:?}");
+    lift(&mut h, 100.0);
+    assert_eq!(active(&h), Some(ids[1]), "short of a third it springs back");
+    h.step_until(SETTLE, |h| crate::modern_swipe::offset(&h.view.ctx) == 0.0);
+    assert_eq!(h.app.ui.module, ModuleId::Develop);
+}

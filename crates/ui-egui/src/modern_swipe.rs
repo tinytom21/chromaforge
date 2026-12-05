@@ -1,7 +1,8 @@
 //! Swiping between photos in the Modern layout's Develop view (fork-owned): a finger that drags the
-//! photo sideways takes it along, and lifting it past a quarter of the width, or in a quick flick,
-//! moves on to the next photo (a swipe left) or the previous one (a swipe right). Short of that
-//! the photo springs back, and so it does at the first and the last photo.
+//! photo sideways takes it along, one to one, with the neighbouring photo coming in beside it, and
+//! lifting it past a third of the width, or in a quick flick, moves on to the next photo (a swipe
+//! left) or the previous one (a swipe right), which settles into place from where the finger left
+//! it. Short of that the photo springs back, and so it does at the first and the last photo.
 //!
 //! It only listens while nothing else wants the drag: the photo fits the view (a zoomed photo's
 //! drag pans it), no tool or card works on the photo, there is no before and after, and one finger
@@ -9,7 +10,9 @@
 //! that shows the original, are the photo's own (`modern::gestures`) and never get here: a finger
 //! that moved less than [`crate::modern_input::SLOP`] is neither.
 //!
-//! The photo is drawn shifted by [`offset`] (`panels::detail`), which this module animates.
+//! The photo is drawn shifted by [`offset`] (`panels::detail`), which this module animates. It runs
+//! from the photo's own drawing, before it reads the offset: run after it (as it was), the photo
+//! showed where the finger had been a frame before.
 //!
 //! Own design.
 
@@ -20,15 +23,15 @@ use crate::modern_input::SLOP;
 use crate::state::{BeforeAfter, RightPanel};
 
 /// How far across the photo's width a release must be to move on (share of the width).
-pub const COMMIT_SHARE: f32 = 0.25;
+pub const COMMIT_SHARE: f32 = 1.0 / 3.0;
+/// The space between a photo and its neighbour while they slide (points).
+pub const GAP: f32 = 24.0;
 /// A release this fast (points a second) moves on even when short of [`COMMIT_SHARE`].
 pub const FLICK_SPEED: f32 = 600.0;
 /// But only after the finger moved this far (points): a twitch is not a flick.
 pub const FLICK_MIN: f32 = 24.0;
 /// How quickly a released photo settles: the offset falls by e every 1 / SETTLE seconds.
 const SETTLE: f32 = 16.0;
-/// Where a photo that moved in starts, as a share of the width: it slides in from that far off.
-const ENTER_SHARE: f32 = 0.3;
 /// The finger's recent path used for its speed (s).
 const SPEED_WINDOW: f64 = 0.12;
 /// A drag against an end of the library moves the photo this much of the finger's way.
@@ -150,6 +153,8 @@ struct Swipe {
     has_next: bool,
     /// Where the photo is drawn, shifted along x.
     shift: f32,
+    /// The photos drawn beside it while it is shifted (found when the frame is, see [`neighbour_ids`]).
+    beside: (Option<lcc_catalog::PhotoId>, Option<lcc_catalog::PhotoId>),
     time: f64,
 }
 
@@ -209,8 +214,9 @@ pub(crate) fn update(app: &mut LccApp, ui: &egui::Ui, canvas: Rect) {
                     Release::Go(step) => {
                         let command = if step == Step::Next { "library.next" } else { "library.previous" };
                         let _ = app.run(command, serde_json::json!({}));
-                        // the new photo slides in from the side the old one left to
-                        s.shift = if step == Step::Next { 1.0 } else { -1.0 } * s.width * ENTER_SHARE;
+                        // the new photo is where its neighbour was drawn beside the old one, and
+                        // slides in from there (the old one is drawn beside it, going out)
+                        s.shift = dx + if step == Step::Next { 1.0 } else { -1.0 } * (s.width + GAP);
                     }
                     Release::SpringBack => {}
                 }
@@ -252,7 +258,38 @@ pub(crate) fn update(app: &mut LccApp, ui: &egui::Ui, canvas: Rect) {
         }
         ctx.request_repaint();
     }
+    // (the neighbours are looked for while the photo is off its place only)
+    s.beside = if s.shift != 0.0 { neighbour_ids(app) } else { (None, None) };
     ctx.data_mut(|d| d.insert_temp(id(), s));
+}
+
+/// The photos drawn beside the one on screen while it is shifted: the one before it and the one
+/// after it in the view's order (none for a selection of several, which steps through itself).
+fn neighbour_ids(app: &mut LccApp) -> (Option<lcc_catalog::PhotoId>, Option<lcc_catalog::PhotoId>) {
+    let Some(active) = app.session.active() else { return (None, None) };
+    if app.session.selection.ids.len() > 1 {
+        return (None, None);
+    }
+    let (_, ids) = app.session.visible_shared();
+    let Some(i) = ids.iter().position(|p| *p == active) else { return (None, None) };
+    (i.checked_sub(1).and_then(|j| ids.get(j)).copied(), ids.get(i + 1).copied())
+}
+
+/// Draws the neighbours of the photo, `shift` points from its place in `area`: each at its own
+/// place, a width and a [`GAP`] away on its side, from its grid thumbnail (what is at hand; the
+/// photo takes over with its own render when the swipe moves on). Nothing when it is not shifted.
+pub(crate) fn draw_neighbours(app: &LccApp, painter: &egui::Painter, area: Rect, shift: f32) {
+    if shift == 0.0 || !shift.is_finite() || !area.is_positive() {
+        return;
+    }
+    let (previous, next) = painter.ctx().data(|d| d.get_temp::<Swipe>(id())).map_or((None, None), |s| s.beside);
+    let step = area.width() + GAP;
+    for (id, dx) in [(previous, shift - step), (next, shift + step)] {
+        // (only what shows)
+        let Some(tex) = id.filter(|_| dx.abs() < area.width()).and_then(|id| app.renderer.thumb(id)) else { continue };
+        let at = crate::panels::detail::fit_texture_rect(area.translate(egui::vec2(dx, 0.0)), tex.size);
+        painter.with_clip_rect(area).image(tex.id(), at, Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+    }
 }
 
 /// Whether the photo has one before it and one after it in the view's order (a selection of
@@ -276,12 +313,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_drag_past_a_quarter_of_the_width_moves_on_and_a_short_one_springs_back() {
+    fn a_drag_past_a_third_of_the_width_moves_on_and_a_short_one_springs_back() {
         let w = 400.0;
-        assert_eq!(release(-101.0, 0.0, w, true, true), Release::Go(Step::Next), "left: the next photo");
-        assert_eq!(release(101.0, 0.0, w, true, true), Release::Go(Step::Previous), "right: the previous one");
-        assert_eq!(release(-99.0, 0.0, w, true, true), Release::SpringBack);
-        assert_eq!(release(99.0, 0.0, w, true, true), Release::SpringBack);
+        assert_eq!(release(-134.0, 0.0, w, true, true), Release::Go(Step::Next), "left: the next photo");
+        assert_eq!(release(134.0, 0.0, w, true, true), Release::Go(Step::Previous), "right: the previous one");
+        assert_eq!(release(-132.0, 0.0, w, true, true), Release::SpringBack);
+        assert_eq!(release(132.0, 0.0, w, true, true), Release::SpringBack);
         assert_eq!(release(0.0, 0.0, w, true, true), Release::SpringBack);
     }
 

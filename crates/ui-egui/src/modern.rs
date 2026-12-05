@@ -575,7 +575,7 @@ pub(crate) fn center(app: &mut LccApp, ui: &mut egui::Ui, m: &'static dyn module
         return;
     }
     gestures(app, ui, canvas);
-    crate::modern_swipe::update(app, ui, canvas);
+    // (the swipe between photos runs in the photo's drawing, `panels::detail`)
     if !app.ui.modern.chrome {
         hint(ui, area);
         return;
