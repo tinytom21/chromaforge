@@ -788,6 +788,15 @@ pub fn release() {
     }
 }
 
+/// Give back what is only being held: the GPU renderer's recycled buffers (and the staging and shared
+/// source buffers behind them) and the allocator's free pages. Safe on any thread, and cheap when there
+/// is nothing: the system asked the app for memory (Android's `onTrimMemory`), possibly from a thread
+/// that is no frame's.
+pub fn trim_now() {
+    crate::gpu::trim_pool(0);
+    release();
+}
+
 thread_local! {
     /// This thread keeps freed memory for its next photo ([`holding_freed_memory`]).
     static HOLDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };

@@ -347,8 +347,10 @@ pub(crate) fn color_image(img: &lcc_raster::Rgba8) -> egui::ColorImage {
     egui::ColorImage { size: [img.width, img.height], source_size: egui::vec2(img.width as f32, img.height as f32), pixels }
 }
 
-/// How far over the budget the open photo's window and before caches may run before they are cut.
-const HARD_FACTOR: usize = 4;
+/// How far over the budget the open photo's window and before caches may run before they are cut
+/// (on a phone, where the budget is smaller to begin with, twice: four times an eighth of 7 GB was
+/// 220 MB of float planes the loupe's caches could hold besides the budget's own).
+const HARD_FACTOR: usize = if cfg!(target_os = "android") { 2 } else { 4 };
 
 /// Which stage caches to clear, in order, so that the rest fit `budget` bytes.
 ///
@@ -431,7 +433,7 @@ pub(crate) fn stage_trim_order(sizes: &[(Slot, usize)], budget: usize) -> Vec<Sl
 /// before / hover renders') may hold together before the idle ones are cleared (see
 /// [`stage_trim_order`] for the open photo's own): they are the decoded-image sized buffers that the
 /// engine's own caches do not count.
-const STAGE_BUDGET_SHARE: usize = 4;
+const STAGE_BUDGET_SHARE: usize = if cfg!(target_os = "android") { 8 } else { 4 };
 
 /// Variant thumbnails kept as textures (LRU), when nothing asks for more.
 pub const VARIANT_TEXTURES: usize = 96;
@@ -643,10 +645,18 @@ impl Slot {
 
 impl Default for Renderer {
     fn default() -> Self {
-        let threads = if cfg!(target_arch = "wasm32") { 0 } else { JobPool::<Slot, Finished>::default_threads().min(6) };
+        let threads = if cfg!(target_arch = "wasm32") { 0 } else { JobPool::<Slot, Finished>::default_threads().min(MAX_WORKERS) };
         Self::with_worker_threads(threads)
     }
 }
+
+/// The most render workers: each holds a photo's worth of float planes while it renders (a window
+/// of a big photo, 100 MB and up), so a phone's eight cores would keep six of them at once, a
+/// few times what its memory has room for. Three there.
+pub const MAX_WORKERS: usize = if cfg!(target_os = "android") { 3 } else { 6 };
+
+/// The grid thumbnail textures kept when the app goes to the background ([`Renderer::trim_memory`]).
+pub const HIDDEN_THUMBS: usize = 48;
 
 /// Workers kept for the stand-ins ([`Slot::is_stand_in`]) on top of the others: the cheapest
 /// pictures (a raw's embedded JPEG, a cached thumbnail or render) never wait for a worker while the
@@ -685,10 +695,10 @@ impl Renderer {
         pool
     }
 
-    /// Explicit worker count for hosts and bounded validation runs (one to six on native).
+    /// Explicit worker count for hosts and bounded validation runs (one to [`MAX_WORKERS`] on native).
     /// Browser hosts continue to use inline jobs or their installed worker offload.
     pub fn with_worker_threads(threads: usize) -> Self {
-        let threads = if cfg!(target_arch = "wasm32") { 0 } else { threads.clamp(1, 6) };
+        let threads = if cfg!(target_arch = "wasm32") { 0 } else { threads.clamp(1, MAX_WORKERS) };
         Renderer {
             #[cfg(test)]
             thumb_jobs_built: 0,
@@ -2470,6 +2480,48 @@ impl Renderer {
         self.requests.retain(|s, _| !matches!(s, Slot::Duplicates(_)));
         self.textures.retain(|s, _| !matches!(s, Slot::Duplicates(_)));
         self.quick_tried.retain(|s, _| !matches!(s, Slot::Duplicates(_)));
+    }
+
+    /// The system wants memory back (Android's `onTrimMemory`, [`LccApp::trim_memory`]): everything
+    /// that is made again when it is drawn goes. The zoomed views' tiles and windows, the camera JPEG
+    /// under them, the stand-ins made ahead, the Before / Compare / second-window renders and every
+    /// stage cache (the float planes a slider drag re-uses: the next render makes them again). The
+    /// pinch-zoom of a big photo is where the memory goes, and these are what it holds. `hidden` (the
+    /// app went to the background): the grid's thumbnail textures go down to [`HIDDEN_THUMBS`].
+    pub fn trim_memory(&mut self, hidden: bool) {
+        self.tiles.clear();
+        self.tile_meta.clear();
+        let slots: Vec<Slot> = self
+            .textures
+            .keys()
+            .copied()
+            .filter(|s| {
+                matches!(
+                    s,
+                    Slot::Window(_)
+                        | Slot::QuickFull
+                        | Slot::QuickAhead(_)
+                        | Slot::Hover
+                        | Slot::Before
+                        | Slot::Compare(_)
+                        | Slot::Second
+                        | Slot::Slide(_)
+                        | Slot::SlidePreview
+                        | Slot::Variant(_)
+                        | Slot::Import(_)
+                        | Slot::Duplicates(_)
+                )
+            })
+            .collect();
+        for slot in slots {
+            self.forget(slot);
+        }
+        for cache in self.stages.values() {
+            cache.clear();
+        }
+        if hidden {
+            self.evict_thumbs(&std::collections::HashSet::new(), HIDDEN_THUMBS);
+        }
     }
 
     /// Drop thumbnails that aren't in `keep` (bounded memory for huge libraries), and queued

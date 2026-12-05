@@ -14,8 +14,21 @@ pub const SNAP: usize = 256;
 /// 4.5 % of an 11:1 view of a 24 MP frame, snapped to [`SNAP`]. The old 768 px cap left Dehaze
 /// tens of codes off the full-frame render from 4:1 up (#1146).
 pub const MAX_MARGIN: usize = 3072;
-/// The most a window may span on either axis: a bound on its texture whatever the window size.
-pub const MAX_SPAN: usize = if cfg!(target_arch = "wasm32") { 3072 } else { 6144 };
+/// A phone: Android, whose GPU shares the RAM with the system and every other app. The caps below
+/// are smaller there. A pinch-zoom in the viewer held 4.0 GB of a 7 GB phone (the low-memory killer
+/// took the app, and the music player with it), where the native gallery it is measured against
+/// peaks at 1.5 GB.
+const PHONE: bool = cfg!(target_os = "android");
+
+/// The most a window may span on either axis: a bound on its texture whatever the window size
+/// (6144² is a 151 MB texture, and the render behind it several 450 MB float buffers; 3072² is
+/// 38 MB and 113 MB, and still holds a phone's whole screen at 100 %).
+pub const MAX_SPAN: usize = span_cap(cfg!(target_arch = "wasm32"), PHONE);
+
+/// [`MAX_SPAN`] for a browser (`wasm`) or a `phone` build.
+const fn span_cap(wasm: bool, phone: bool) -> usize {
+    if wasm || phone { 3072 } else { 6144 }
+}
 
 /// A zoomed view the loupe asked tiles for: which photo and side, the size of the zoomed frame,
 /// the part of it the on-screen tiles cover, and the look they are rendered with.
@@ -747,7 +760,19 @@ pub fn window_for(full_w: usize, full_h: usize, visible: (f32, f32, f32, f32), m
 pub const TILE: usize = 1024;
 
 /// The bytes the tile textures may hold together before the least recently drawn go.
-pub const TILE_BUDGET: usize = if cfg!(target_arch = "wasm32") { 96 << 20 } else { 384 << 20 };
+pub const TILE_BUDGET: usize = tile_budget(cfg!(target_arch = "wasm32"), PHONE);
+
+/// [`TILE_BUDGET`] for a browser (`wasm`) or a `phone` build: a phone's screen is 1080 × 2340 px, six
+/// tiles at 100 %, and what has scrolled away is rendered again in moments.
+const fn tile_budget(wasm: bool, phone: bool) -> usize {
+    if wasm {
+        96 << 20
+    } else if phone {
+        128 << 20
+    } else {
+        384 << 20
+    }
+}
 
 /// The tile side on a host whose textures are at most `texture_side` px.
 pub fn tile_side(texture_side: usize) -> usize {
@@ -783,8 +808,9 @@ pub fn tile_render_window(full: (usize, usize), tile: PixelWindow) -> PixelWindo
     PixelWindow { x: x0, y: y0, w: x1.saturating_sub(x0).max(1), h: y1.saturating_sub(y0).max(1) }
 }
 
-/// The most tiles one view asks for in a frame (a bound whatever the zoom and canvas).
-pub const MAX_TILES: usize = 64;
+/// The most tiles one view asks for in a frame (a bound whatever the zoom and canvas), all of which
+/// fit [`TILE_BUDGET`] (a view's own tiles must not evict each other).
+pub const MAX_TILES: usize = if PHONE { 24 } else { 64 };
 /// The most tiles from the centre of the view, on each axis, that are looked at.
 const MAX_REACH: usize = 5;
 
@@ -1012,6 +1038,24 @@ mod tests {
     use crate::state::AppSettings;
 
     const BIG: usize = 16384;
+
+    /// A phone's windows and tiles are a fraction of the desktop's, and a view's own tiles
+    /// always fit the budget (else they would evict each other every frame).
+    #[test]
+    fn a_phone_holds_smaller_windows_and_fewer_tiles_than_a_desktop() {
+        assert!(span_cap(false, true) < span_cap(false, false));
+        assert!(tile_budget(false, true) < tile_budget(false, false) / 2);
+        assert!(tile_budget(true, true) <= tile_budget(false, true), "a browser is smaller still");
+        // a phone's screen at 100 % (1080 x 2340 px) in one window, whatever the margin around it
+        assert!(span_cap(false, true) >= 2340 + 2 * SNAP.min(512));
+        // the most tiles a view asks for, as RGBA, against the bytes they may hold
+        let tile = TILE * TILE * 4;
+        for (max, budget) in [(64, tile_budget(false, false)), (24, tile_budget(false, true))] {
+            assert!(max * tile <= budget, "{max} tiles of {tile} bytes in {budget}");
+        }
+        assert!(MAX_TILES * tile <= TILE_BUDGET, "this build");
+        assert_eq!(MAX_SPAN % SNAP, 0);
+    }
 
     fn sizes(drawn: f32, canvas: f32, native: usize) -> ViewSizes {
         ViewSizes { drawn_long: drawn, canvas_long: canvas, native_long: native, texture_side: BIG, draft: None, windows: true }
