@@ -1474,6 +1474,28 @@ pub fn set_pool_vram_share(share: u64) {
     let _ = share;
 }
 
+/// A view's stages keep its uploaded source between renders only when the view renders at least `1/share` of the
+/// source's pixels (0, the default: whatever size it renders at). A phone's viewer renders the screen's pixels from a
+/// 2560 px preview, five times as many: the 50 MB upload its stages kept was more than everything else they held, and
+/// only a change of geometry (a crop, a zoom) samples the source again; a slider reuses what was sampled.
+pub fn set_view_source_share(share: usize) {
+    #[cfg(not(target_arch = "wasm32"))]
+    render::VIEW_SOURCE_SHARE.store(share, Ordering::Relaxed);
+    #[cfg(target_arch = "wasm32")]
+    let _ = share;
+}
+
+/// Hold the joint colour noise reduction's bands to at most `bytes` besides its output (`None`, the default: as many
+/// rows as the device's memory allows, see `render::band_budget_from`), but never narrower than one band with its halo:
+/// the cap never sends the step to the CPU. A phone's device reports about all of its RAM as its own memory, so the
+/// plan filtered a zoomed window's whole 4-5 MP at once: a dozen float values a pixel, 300 MB.
+pub fn set_nr_band_cap(bytes: Option<usize>) {
+    #[cfg(not(target_arch = "wasm32"))]
+    render::NR_BAND_CAP.store(bytes.unwrap_or(0), Ordering::Relaxed);
+    #[cfg(target_arch = "wasm32")]
+    let _ = bytes;
+}
+
 /// Keep at most `bytes` of recycled buffers in the free pool from now on (trimming it now), or
 /// more while a card works when [`set_pool_vram_share`] allows it.
 pub fn set_pool_limit(bytes: u64) {
