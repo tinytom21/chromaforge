@@ -532,6 +532,8 @@ mod tests_tool_profiles;
 #[cfg(test)]
 mod tests_tool_row;
 #[cfg(test)]
+mod tests_touch_feel;
+#[cfg(test)]
 mod tests_unsaved;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests_update;
