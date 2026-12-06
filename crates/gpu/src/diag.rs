@@ -2,7 +2,8 @@
 //!
 //! - upload traffic: bytes the renderer passes to `Queue::write_buffer` and through its staging buffers, as atomics
 //!   that [`take_traffic`] reads and resets once per log interval;
-//! - the devices to look at ([`note_device`]: the window's, which eframe/egui-wgpu draws on, and the renderer's own),
+//! - the devices to look at ([`note_device`]: the window's, which eframe/egui-wgpu draws on, the renderer's own and
+//!   the second card's; `window+renderer` when the renderer adopted the window's device),
 //!   and for each wgpu's internal counters (the `counters` feature) and the Vulkan allocator's report, grouped by the
 //!   label of the allocation's owner ([`snapshot`]).
 //!
@@ -45,7 +46,7 @@ pub fn take_traffic() -> [u64; 4] {
 static DEVICES: Mutex<Vec<(&'static str, wgpu::Device)>> = Mutex::new(Vec::new());
 
 /// Look at `device` (named `name`) in [`snapshot`]. The same device twice (the window's, adopted by the renderer) is
-/// listed once.
+/// listed once, as `window+renderer`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn note_device(name: &'static str, device: wgpu::Device) {
     let mut d = DEVICES.lock().unwrap_or_else(PoisonError::into_inner);
@@ -97,11 +98,15 @@ pub fn snapshot(detail: bool, top: usize) -> Vec<DeviceSnapshot> {
     let mut out = Vec::new();
     let mut seen: Vec<wgpu::Device> = Vec::new();
     let renderer = crate::existing_device().map(|g| g.device.clone());
-    let all = devices.into_iter().chain(renderer.map(|d| ("renderer", d)));
+    // (and the second card's, when thumbnails run there: its buffers come from the same pool)
+    let helper = crate::helper::current().map(|g| g.device.clone());
+    let all = devices.into_iter().chain(renderer.clone().map(|d| ("renderer", d))).chain(helper.map(|d| ("helper", d)));
     for (name, device) in all {
         if seen.contains(&device) {
             continue;
         }
+        // the renderer adopted the window's device: one device, both kinds of allocation (`egui_*` and `lcc_pool`)
+        let name = if renderer.as_ref() == Some(&device) && name != "renderer" { "window+renderer" } else { name };
         let c = device.get_internal_counters().hal;
         let mut s = DeviceSnapshot {
             name,

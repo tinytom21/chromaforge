@@ -32,8 +32,10 @@
 //!   probe ([`set_egui_probe`]); without it they are absent;
 //! - `surf`: the window in pixels, and `est` MB of three RGBA8 swapchain images (an estimate; the driver's real
 //!   swapchain memory is not visible to wgpu);
-//! - `gpuapi[name=...]`: per device wgpu knows (`window` = eframe's, `renderer` = ours when it made its own): `buf`/`tex`/`bg`
-//!   live buffers, textures, bind groups; `bufmem`/`texmem` MB wgpu-hal attributes to them; `allocs` memory allocations;
+//! - `gpuapi[name=...]`: per device wgpu knows (`window` = eframe's, `renderer` = ours when it made its own,
+//!   `window+renderer` = eframe's adopted by ours, the usual case on the phone and the desktop, `helper` = the
+//!   second card's): `buf`/`tex`/`bg` live buffers, textures, bind groups; `bufmem`/`texmem` MB wgpu-hal attributes
+//!   to them; `allocs` memory allocations;
 //!   `alloc` MB of the Vulkan allocator's live allocations, `reserved` MB it holds in blocks, `blocks` their number;
 //! - `thumb`: grid thumbnail lookups. `hit` stored/latest/embedded/larger (the thumbnail cache found it: exact key, the
 //!   photo's latest of other settings, the camera preview cached, these settings at a larger size fitted down); `miss` missing/key/size/other (a render job found no thumbnail
