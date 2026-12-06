@@ -1064,15 +1064,6 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         return;
     };
     let Some(photo) = app.session.catalog.photo(id).cloned() else { return };
-    // a photo that is only a thumbnail here (device sync) asks for its smart preview once it has been on screen
-    // for Settings ▸ Sync's delay, or at once when zoomed in: one swiped past is never downloaded (map
-    // lookups; a frame is drawn when the delay ends)
-    let after = std::time::Duration::from_secs(u64::from(app.ui.settings.sync_preview_after_s));
-    let zoomed = !matches!(app.ui.zoom, Zoom::Fit);
-    let now = ui.input(|i| i.time);
-    if let Some(wait) = app.session.sync_view(id, zoomed, after, now) {
-        ui.ctx().request_repaint_after(wait);
-    }
     brief_info(app, ui.ctx(), id);
     let mut d = (*photo.develop).clone();
     // the full-screen preview shows the photo only: no tool overlays; nor does the Import tab's loupe, which has no
@@ -1193,6 +1184,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     let before_img = in_pane(before_area, img_rect);
     let before_target = in_pane(before_area, target_rect);
     app.image_rect = Some(img_rect);
+    sync_view(app, ui, id, (canvas, main_area, areas.len() > 1), display_aspect, native);
     #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
     let brush_released = if right == RightPanel::Masking && !navigating && resp.drag_stopped() && matches!(app.gesture, Some(Gesture::Brush { .. })) {
         let early_map = crop_view.as_ref().map_or_else(|| CanvasMap::new(&frame, img_rect), |v| v.map.clone());
@@ -3692,6 +3684,57 @@ fn wb_loupe(app: &LccApp, ui: &egui::Ui, q: Pos2, img: Rect, canvas: Rect) {
         register(ui.ctx(), "canvas:wbLoupeReadout", band);
     }
 }
+
+/// Device sync: photo `id`, on screen, asks for its smart preview when this device holds only its thumbnail, once it
+/// has been on screen for Settings ▸ Sync's delay, or at once when it is zoomed in: shown bigger than its view, part
+/// of it cut off (what also keeps a one-finger swipe from moving on, `modern_swipe`). One swiped past is never
+/// downloaded. `views` is the photo's pane, the area it is laid out in and whether that is one of two (Before and
+/// After side by side or stacked, where the area is the view).
+///
+/// The zoom level alone doesn't say zoomed in: Lock Zoom Position carries it to every photo, and a percentage a
+/// little over the fit size (a pinch let go of just short of Fit) still shows the whole photo inside the pane's
+/// margin, so a swipe moves on and every photo flicked past counted as zoomed in and was downloaded at once. Map
+/// lookups; a frame is drawn when the delay ends. Each photo asked for is logged (`lcc-sync-open`).
+fn sync_view(app: &mut LccApp, ui: &egui::Ui, id: PhotoId, views: (Rect, Rect, bool), aspect: f32, native: [usize; 2]) {
+    use lcc_engine::device_sync::PreviewFetch;
+    let (pane, area, split) = views;
+    let ppp = ui.ctx().pixels_per_point();
+    let shown = fit_rect(area, aspect, app.ui.zoom, native, ppp, app.ui.pan);
+    let zoomed_in = zoomed(shown, if split { area } else { pane });
+    let after = std::time::Duration::from_secs(u64::from(app.ui.settings.sync_preview_after_s));
+    let now = ui.input(|i| i.time);
+    let unasked = app.session.sync_preview_state(id) == Some(PreviewFetch::Thumbnail);
+    if let Some(wait) = app.session.sync_view(id, zoomed_in, after, now) {
+        ui.ctx().request_repaint_after(wait);
+    }
+    if unasked && app.session.sync_preview_state(id).is_some_and(|s| s != PreviewFetch::Thumbnail) {
+        let reason = if zoomed_in {
+            "zoomed in".to_string()
+        } else if after.is_zero() {
+            "immediately (delay 0)".to_string()
+        } else {
+            let since = app.session.sync_viewing().filter(|(v, _)| *v == id).map_or(now, |(_, at)| at);
+            format!("lingered {:.0} ms", (now - since).max(0.0) * 1000.0)
+        };
+        let fit = fit_rect(area, aspect, Zoom::Fit, native, ppp, app.ui.pan);
+        log::info!(
+            target: SYNC_OPEN_TARGET,
+            "{SYNC_OPEN_TARGET} photo={} reason={reason} zoom={:?} shown={:.0}x{:.0} fit={:.0}x{:.0} pane={:.0}x{:.0} ({:.0}% of fit)",
+            id.0,
+            app.ui.zoom,
+            shown.width(),
+            shown.height(),
+            fit.width(),
+            fit.height(),
+            pane.width(),
+            pane.height(),
+            shown.width() / fit.width().max(1.0) * 100.0
+        );
+    }
+}
+
+/// The log target of the photos asked for on open (the Android app gives it a logcat tag of its own).
+pub(crate) const SYNC_OPEN_TARGET: &str = "lcc-sync-open";
 
 /// The photo `img` reaches past its pane `canvas`: a drag pans it.
 pub(crate) fn zoomed(img: Rect, canvas: Rect) -> bool {

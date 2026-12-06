@@ -28,6 +28,8 @@ pub(crate) mod progress;
 pub(crate) mod record;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod roll;
+#[cfg(any(test, feature = "test-support"))]
+pub mod testing;
 #[cfg(test)]
 mod tests;
 mod wire;
@@ -546,6 +548,12 @@ impl Session {
         } else {
             Some(after - waited)
         }
+    }
+
+    /// The photo the loupe last showed ([`Session::sync_view`]) and since when it has been on screen (the frame
+    /// clock's seconds).
+    pub fn sync_viewing(&self) -> Option<(PhotoId, f64)> {
+        self.device_sync.viewing
     }
 
     /// The most the previews fetched on open may take, in MB (0: automatic, a share of the drive). A

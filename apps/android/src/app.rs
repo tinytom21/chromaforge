@@ -20,6 +20,9 @@ const MEMLOG_TAG: &str = "lcc-mem";
 /// The GPU allocator report's (`adb logcat -s lcc-gpu`) and the thumbnail lookups' (`-s lcc-thumb`) tags.
 const GPULOG_TAG: &str = "lcc-gpu";
 const THUMBLOG_TAG: &str = "lcc-thumb";
+/// The photos device sync asks a preview for as they are viewed (`adb logcat -s lcc-sync-open`): why (lingered,
+/// zoomed in, no delay) and the zoom it was shown at.
+const SYNCOPEN_TAG: &str = "lcc-sync-open";
 
 /// Logcat gets everything under the app's own tag, and the memory diagnostic log (target
 /// [`MEMLOG_TAG`]) under a tag of its own, so it can be read alone.
@@ -28,6 +31,7 @@ struct Logger {
     mem: android_logger::AndroidLogger,
     gpu: android_logger::AndroidLogger,
     thumb: android_logger::AndroidLogger,
+    sync_open: android_logger::AndroidLogger,
 }
 
 impl Logger {
@@ -37,6 +41,7 @@ impl Logger {
             MEMLOG_TAG => &self.mem,
             GPULOG_TAG => &self.gpu,
             THUMBLOG_TAG => &self.thumb,
+            SYNCOPEN_TAG => &self.sync_open,
             _ => &self.app,
         }
     }
@@ -59,6 +64,7 @@ fn init_logging() {
         mem: android_logger::AndroidLogger::new(config(MEMLOG_TAG)),
         gpu: android_logger::AndroidLogger::new(config(GPULOG_TAG)),
         thumb: android_logger::AndroidLogger::new(config(THUMBLOG_TAG)),
+        sync_open: android_logger::AndroidLogger::new(config(SYNCOPEN_TAG)),
     }));
     if log::set_logger(logger).is_ok() {
         log::set_max_level(log::LevelFilter::Info);

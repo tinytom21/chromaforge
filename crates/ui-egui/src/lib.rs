@@ -423,6 +423,8 @@ mod tests_panels;
 #[cfg(test)]
 mod tests_phone_viewer_memory;
 #[cfg(test)]
+mod tests_sync_linger;
+#[cfg(test)]
 mod tests_pickers;
 #[cfg(test)]
 mod tests_pixel_shift;
