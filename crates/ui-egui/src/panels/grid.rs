@@ -730,7 +730,7 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
         && let Some(y) = handle_to
             .or(pinch_to)
             .or_else(|| last.as_ref().and_then(|a| a.reflow_offset(lay_id, &ids, &lay)))
-            .or_else(|| modern.then(|| crate::modern_input::scroll_ahead(ui.ctx(), grid_area_id, scroll_rect, total_h)).flatten())
+            .or_else(|| modern.then(|| crate::modern_input::scroll_ahead(ui.ctx(), ui.layer_id(), grid_area_id, scroll_rect, total_h)).flatten())
     {
         area_ui = area_ui.vertical_scroll_offset(y);
     }

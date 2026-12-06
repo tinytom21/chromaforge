@@ -374,8 +374,12 @@ impl Scroller {
 /// returns the offset to start the area from this frame (`area`: the scroll area's id, `rect`: where
 /// it is, `content`: its content's height). `None`: no scroll over `rect` this frame (the delta is
 /// left to egui, e.g. a mouse wheel's, which the area takes as before).
-pub fn scroll_ahead(ctx: &egui::Context, area: egui::Id, rect: egui::Rect, content: f32) -> Option<f32> {
-    let (delta, over) = ctx.input(|i| (i.smooth_scroll_delta.y, i.pointer.latest_pos().is_some_and(|p| rect.contains(p))));
+pub fn scroll_ahead(ctx: &egui::Context, layer: egui::LayerId, area: egui::Id, rect: egui::Rect, content: f32) -> Option<f32> {
+    // only when the area is what the finger is on: not under a page, window or menu laid over it (Settings over the
+    // grid), whose own scroll this would take
+    let at = ctx.input(|i| i.pointer.latest_pos());
+    let over = at.is_some_and(|p| rect.contains(p) && ctx.layer_id_at(p).is_none_or(|l| l == layer));
+    let delta = ctx.input(|i| i.smooth_scroll_delta.y);
     if delta == 0.0 || !delta.is_finite() || !over || !content.is_finite() {
         return None;
     }
