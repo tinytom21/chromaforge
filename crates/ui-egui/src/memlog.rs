@@ -35,8 +35,8 @@
 //! - `gpuapi[name=...]`: per device wgpu knows (`window` = eframe's, `renderer` = ours when it made its own): `buf`/`tex`/`bg`
 //!   live buffers, textures, bind groups; `bufmem`/`texmem` MB wgpu-hal attributes to them; `allocs` memory allocations;
 //!   `alloc` MB of the Vulkan allocator's live allocations, `reserved` MB it holds in blocks, `blocks` their number;
-//! - `thumb`: grid thumbnail lookups. `hit` stored/latest/embedded (the thumbnail cache found it: exact key, the photo's
-//!   latest of other settings, the camera preview cached); `miss` missing/key/size/other (a render job found no thumbnail
+//! - `thumb`: grid thumbnail lookups. `hit` stored/latest/embedded/larger (the thumbnail cache found it: exact key, the
+//!   photo's latest of other settings, the camera preview cached, these settings at a larger size fitted down); `miss` missing/key/size/other (a render job found no thumbnail
 //!   of its key: nothing stored, stored under another key, stored smaller, other); `dec` the sources decoded for a
 //!   miss, `orig`, `smart`, `tproxy` (a synced `Thumbnails` file), `mem` (taken from memory, count only), `other` (video poster, demo) each `count/MB` (3 x f32
 //!   per pixel), `emb` camera JPEGs decoded `count/MB`, `max` the biggest decode in MB; `stale` proxy file checks
@@ -277,10 +277,11 @@ impl LccApp {
         );
         let _ = write!(
             o,
-            "thumb[hit={}/{}/{} miss={}/{}/{}/{} dec: orig={}/{} smart={}/{} tproxy={}/{} mem={} other={} emb={}/{} max={} stale={}/{}] ",
+            "thumb[hit={}/{}/{}/{} miss={}/{}/{}/{} dec: orig={}/{} smart={}/{} tproxy={}/{} mem={} other={} emb={}/{} max={} stale={}/{}] ",
             d.hits[0],
             d.hits[1],
             d.hits[2],
+            d.hits[3],
             d.misses[0],
             d.misses[1],
             d.misses[2],

@@ -17,9 +17,10 @@ const DETAIL_LINES: usize = 20;
 pub enum SourceKind {
     /// The photo's original file, decoded (a raw at reduced size, a JPEG whole).
     Original,
-    /// A stored smart preview (the library's `Smart Previews`), decoded whole at its own size.
+    /// A stored smart preview (the library's `Smart Previews`), decoded at the job's level's size (a grid
+    /// thumbnail's 512 px; DCT-scaled, never the proxy's whole 2560 px for a thumbnail).
     SmartPreview,
-    /// A synced thumbnail proxy (`Thumbnails`, `smart::THUMB`), decoded whole.
+    /// A synced thumbnail proxy (`Thumbnails`, `smart::THUMB`), decoded at the job's level's size.
     ThumbProxy,
     /// A decoded source already in memory (cut down, or used as it is).
     Memory,
@@ -36,6 +37,9 @@ pub enum Hit {
     Latest,
     /// The camera's embedded preview, cached.
     EmbeddedCached,
+    /// The cached thumbnail of exactly these settings at a larger size (a render job's lookup), fitted down: a
+    /// cell that needs less than the thumbnail rendered before does not render it again.
+    Larger,
 }
 
 /// Why a render job found no thumbnail.
@@ -52,7 +56,7 @@ pub enum Miss {
     Other,
 }
 
-static HITS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static HITS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static MISSES: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 /// Per [`SourceKind`] (5): decodes, pixels, bytes (3 x f32 per pixel).
 static DECODES: [[AtomicU64; 3]; 5] = [const { [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)] }; 5];
@@ -146,8 +150,8 @@ impl Drop for HeldWork {
 /// What the counters say, since the last [`take`].
 #[derive(Default, Debug, Clone)]
 pub struct Report {
-    /// Hits: stored, latest, embedded cached.
-    pub hits: [u64; 3],
+    /// Hits: stored, latest, embedded cached, stored at a larger size.
+    pub hits: [u64; 4],
     /// Misses: missing, key changed, wrong size, other.
     pub misses: [u64; 4],
     /// Source decodes by kind (original, smart preview, thumb proxy, memory, other): count, pixels, bytes.

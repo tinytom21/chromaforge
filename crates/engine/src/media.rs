@@ -61,6 +61,11 @@ impl SettingsHashes {
     }
 }
 
+/// Whether a grid thumbnail job hands back a source it decoded from a smart preview or a synced thumbnail for the
+/// session's cache ([`RenderJob::run`]): not on a phone, where its memory is worth more than the few ms the proxy's
+/// decode at thumbnail size takes again.
+const DROP_PROXY_THUMB_SOURCES: bool = cfg!(target_os = "android");
+
 /// Bump when the pipeline's output changes, to invalidate cached thumbnails.
 pub const RENDER_CACHE_VERSION: u64 = 94;
 
@@ -469,9 +474,11 @@ pub enum SourceRef {
         /// A thumbnail's loader, used instead of `loader` (see [`ReducedLoader`]); `None` for every other job.
         reduced: Option<ReducedLoader>,
     },
-    /// A smart preview standing in for a missing original.
+    /// A smart preview standing in for a missing original, decoded at most `max_edge` long (the level's: a
+    /// grid thumbnail's 512 px, never the proxy's whole 2560 px, [`crate::smart::load_fit`]).
     Smart {
         path: std::path::PathBuf,
+        max_edge: usize,
     },
     /// A video clip: its poster frame at `time` (`None`: [`lcc_video::default_poster_time`]),
     /// at most `max_edge` long (M14.3). A clip that can't be decoded gives [`video_placeholder`].
@@ -547,7 +554,7 @@ impl SourceRef {
             }
             SourceRef::Video { path, time, max_edge } => Arc::new(video_poster(path, *time, *max_edge)?),
             #[cfg(not(target_arch = "wasm32"))]
-            SourceRef::Smart { path } => return crate::smart::load(path),
+            SourceRef::Smart { path, max_edge } => return crate::smart::load_fit(path, Some(*max_edge)),
             #[cfg(target_arch = "wasm32")]
             SourceRef::Smart { .. } => return Err("smart previews are not available here".into()),
         };
@@ -619,7 +626,8 @@ impl SourceRef {
                         None => return Err(e),
                     }
                 };
-                crate::smart::load(&sp).map_err(|e2| format!("{e}; smart preview: {e2}"))
+                // (at the size the original was to be decoded at: a grid thumbnail's, not the proxy's own)
+                crate::smart::load_fit(&sp, Some(max_edge)).map_err(|e2| format!("{e}; smart preview: {e2}"))
             }
             (r, _) => r,
         }
@@ -1243,7 +1251,7 @@ impl MediaCache {
             // (a proxy cut short fails to load, like the offline original; the worker's fallback
             // in `SourceRef::load` only uses a proxy that passes `smart::is_valid`)
             if self.availability.is_offline(path) && self.availability.exists(&sp.to_string_lossy()) == Some(true) {
-                return SourceRef::Smart { path: sp };
+                return SourceRef::Smart { path: sp, max_edge };
             }
             let mut r = self.origin_ref(&p.source, max_edge);
             if let SourceRef::File { fallback, .. } = &mut r {
@@ -1644,7 +1652,7 @@ impl RenderJob {
         use crate::diag::{Miss, SourceKind};
         let (kind, shared) = match &self.source {
             SourceRef::Loaded(_) | SourceRef::Fit { .. } => (SourceKind::Memory, true),
-            SourceRef::Smart { path } => (crate::diag::proxy_kind(path), false),
+            SourceRef::Smart { path, .. } => (crate::diag::proxy_kind(path), false),
             SourceRef::File { fallback, .. } if source.from_proxy => {
                 (fallback.as_deref().map_or(SourceKind::SmartPreview, crate::diag::proxy_kind), false)
             }
@@ -1746,14 +1754,23 @@ impl RenderJob {
                 frame: None,
             };
         }
-        if let Some((cache, key)) = &self.cache
-            && let Some(img) = cache.get_at(self.cache_generation, *key)
-        {
-            crate::diag::hit(crate::diag::Hit::Stored);
-            if let Some(kept) = &self.kept {
-                kept.keep(*key, img.clone());
+        // (a thumbnail of these settings stored at a larger size serves a cell that needs less: fitted down)
+        let stored = self.cache.as_ref().and_then(|(cache, key)| {
+            if let Some(img) = cache.get_at(self.cache_generation, *key) {
+                crate::diag::hit(crate::diag::Hit::Stored);
+                return Some((*key, img, false));
             }
-            let image = Arc::unwrap_or_clone(img);
+            let kept = self.kept.as_ref()?;
+            let (real, img) = kept.larger_keys().find_map(|k| cache.get_at(self.cache_generation, k).map(|img| (k, img)))?;
+            crate::diag::hit(crate::diag::Hit::Larger);
+            Some((real, img, true))
+        });
+        if let Some((real, img, larger)) = stored {
+            if let Some(kept) = &self.kept {
+                kept.keep(real, img.clone());
+            }
+            let bucket = self.kept.as_ref().map_or(usize::MAX, |k| k.bucket);
+            let image = if larger && img.width.max(img.height) > bucket { fit_for_display(&img, bucket, bucket) } else { Arc::unwrap_or_clone(img) };
             let histogram = Histogram::of_srgb8(&image);
             return RenderResult {
                 request_id: self.request_id,
@@ -1806,6 +1823,9 @@ impl RenderJob {
             Some(e) => Err(e),
             None => self.source.load_source_of(self.source_key).and_then(|s| closing().map_or(Ok(s), Err)),
         };
+        // (on a phone, a grid thumbnail's source decoded from a proxy is not kept either: the proxy decodes again at
+        // thumbnail size in a few ms, and a grid's worth of them filled the thumbnail sources' share of the budget)
+        let keep_source = keep_source && !(DROP_PROXY_THUMB_SOURCES && self.cache.is_some() && source.as_ref().is_ok_and(|s| s.from_proxy));
         match source {
             Ok(source) if self.superseded.as_ref().is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) => {
                 RenderResult { loaded: keep_source.then_some(source), ..self.failed(SUPERSEDED.into()) }
@@ -2482,6 +2502,16 @@ pub struct KeptThumb {
 }
 
 impl KeptThumb {
+    /// The cache keys of this thumbnail (the same settings, version, camera profiles, sensor maps and source level)
+    /// at the larger sizes, smallest first: each is this picture rendered larger, so one stored serves this job
+    /// fitted down (a phone's cell that needs 384 px where a 512 px thumbnail was rendered before).
+    fn larger_keys(&self) -> impl Iterator<Item = Hash128> + '_ {
+        THUMB_SIZES
+            .into_iter()
+            .filter(|b| *b > self.bucket)
+            .map(|b| thumb_key(&self.content_key, self.settings_hash, b, self.version, self.sensor, self.salt))
+    }
+
     /// `img`, this job's thumbnail kept under `real` (just rendered, or shown from the cache), is also the photo's
     /// kept thumbnail, unless the kept one has this look already at this size or larger. So a cell shown from the
     /// cache keeps what it shows (a thumbnail cached before photos kept one; a look an undo or a reset went back to),
@@ -2672,7 +2702,11 @@ impl crate::Session {
             *max_edge = cap.min(*max_edge);
         }
         let discard_source = thumb_bucket.is_some() && level == SourceLevel::Preview;
-        if discard_source && let SourceRef::File { max_edge, .. } | SourceRef::Demo { max_edge, .. } | SourceRef::Video { max_edge, .. } = &mut source
+        if discard_source
+            && let SourceRef::File { max_edge, .. }
+            | SourceRef::Demo { max_edge, .. }
+            | SourceRef::Video { max_edge, .. }
+            | SourceRef::Smart { max_edge, .. } = &mut source
         {
             *max_edge = needed.min(*max_edge);
         }
@@ -4173,7 +4207,7 @@ mod tests {
             .unwrap();
         // known: the original and the smart preview are missing, the thumbnail is there (synchronous checks)
         match s.media.source_ref(&p, SourceLevel::Preview) {
-            SourceRef::Smart { path } => assert_eq!(path, thumb),
+            SourceRef::Smart { path, .. } => assert_eq!(path, thumb),
             _ => panic!("the thumbnail is the source"),
         }
         assert_eq!(s.media.source_ref(&p, SourceLevel::Preview).load_source().unwrap().image.width, 512);
@@ -4183,7 +4217,7 @@ mod tests {
         std::fs::write(&smart, crate::smart::encode(&lcc_scenes::demo_library()[0].render(160, 100), None).unwrap()).unwrap();
         s.media.availability = Default::default();
         match s.media.source_ref(&p, SourceLevel::Preview) {
-            SourceRef::Smart { path } => assert_eq!(path, smart),
+            SourceRef::Smart { path, .. } => assert_eq!(path, smart),
             _ => panic!("the smart preview is the source"),
         }
         std::fs::remove_file(&smart).unwrap();
@@ -4200,6 +4234,80 @@ mod tests {
         let r = s2.thumb_job(p.id, THUMB_SIZES[0]).unwrap().run();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(r.rendered.is_ok(), "{:?}", r.rendered.err());
+    }
+
+    /// A grid thumbnail of a photo whose original is not here renders from its 2560 px smart preview decoded at the
+    /// thumbnail level's size (DCT-scaled), never whole: the phone's grid decoded the whole preview as 3 x f32 a pixel
+    /// (56 MB) for every 384 or 512 px thumbnail. Both ways the preview is found: known to be the source, and the
+    /// render worker's fallback for an original not known to be missing.
+    #[test]
+    fn a_grid_thumbnail_decodes_a_smart_preview_at_thumbnail_size() {
+        let dir = std::env::temp_dir().join(format!("lcc-thumb-smart-size-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let p =
+            Photo::new(PhotoId(1), Source::File { path: dir.join("Synced/a.jpg").to_string_lossy().to_string() }, "a.jpg", "JPEG", 4000, 3000, "");
+        let smart = crate::smart::sharded_file_path(&crate::smart::dir(&dir), &p);
+        std::fs::create_dir_all(smart.parent().unwrap()).unwrap();
+        std::fs::write(&smart, crate::smart::encode(&lcc_scenes::demo_library()[0].render(2560, 1920), None).unwrap()).unwrap();
+        assert_eq!(crate::smart::load(&smart).unwrap().image.width, 2560, "the preview itself is 2560 px");
+        let session = || {
+            let mut s = crate::Session::new();
+            s.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(p.clone()) }).unwrap();
+            s.media.smart_dir = Some(crate::smart::dir(&dir));
+            s
+        };
+        for bucket in [256, 384, 512] {
+            // known: the original is missing and the smart preview is the source
+            let mut s = session();
+            let job = s.thumb_job(p.id, bucket).unwrap();
+            assert!(matches!(job.source, SourceRef::Smart { .. }), "the smart preview is the source");
+            let r = job.run();
+            assert!(r.rendered.is_ok(), "{:?}", r.rendered.err());
+            let src = r.loaded.expect("the decoded source comes back (off a phone)");
+            assert!(src.from_proxy);
+            let long = src.image.width.max(src.image.height);
+            assert!(long <= 2 * bucket && long <= SourceLevel::Thumb.max_edge(), "{bucket} px thumbnail decoded the preview at {long} px");
+            assert_eq!(r.rendered.unwrap().image.width, bucket);
+            // not known yet: the worker's fallback for the original finds the preview, at the same size
+            let mut s = session();
+            s.media.availability.set_probe(Arc::new(|_| {
+                std::thread::sleep(std::time::Duration::from_secs(30));
+                false
+            }));
+            s.media.availability.run_in_background(Arc::new(|| {}));
+            let job = s.thumb_job(p.id, bucket).unwrap();
+            assert!(matches!(job.source, SourceRef::File { .. }), "the original is tried first");
+            let r = job.run();
+            assert!(r.rendered.is_ok(), "{:?}", r.rendered.err());
+            let long = r.loaded.map(|s| s.image.width.max(s.image.height)).unwrap();
+            assert!(long <= 2 * bucket && long <= SourceLevel::Thumb.max_edge(), "fallback: {bucket} px thumbnail decoded {long} px");
+        }
+        // a preview asked for whole (the loupe) is still the whole preview
+        let mut s = session();
+        assert_eq!(s.media.source_ref(&p, SourceLevel::Preview).load_source().unwrap().image.width, 2560);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A cell that needs a smaller thumbnail than the one stored for these settings is served from that one, fitted
+    /// down, without decoding or rendering anything (the phone's grid rendered every photo again for want of the
+    /// exact size). Another look stored larger does not serve it: the settings are in the key.
+    #[test]
+    fn a_stored_larger_thumbnail_of_the_same_look_serves_a_smaller_cell() {
+        let mut s = crate::Session::with_demo();
+        let id = s.active().unwrap();
+        let r = s.thumb_job(id, 384).unwrap().run();
+        assert!(r.loaded.is_some(), "the first thumbnail renders");
+        let first = r.rendered.unwrap().image;
+        assert_eq!(first.width.max(first.height), 384);
+        let r = s.thumb_job(id, 256).unwrap().run();
+        assert!(r.loaded.is_none(), "served from the stored 384 px thumbnail: nothing decoded");
+        let img = r.rendered.unwrap().image;
+        assert_eq!(img.width.max(img.height), 256, "fitted down to the cell's size");
+        // a larger cell than what is stored renders
+        assert!(s.thumb_job(id, 512).unwrap().run().loaded.is_some());
+        // an edit: the stored 384 and 512 px thumbnails are another look and are not used
+        s.execute("develop.set", &serde_json::json!({"values": {"light.exposure": 0.8}})).unwrap();
+        assert!(s.thumb_job(id, 256).unwrap().run().loaded.is_some(), "an edited photo renders its own look");
     }
 
     /// A photo edited since its last view (an Auto Sync edit, its thumbnail built with the edit)
