@@ -302,3 +302,30 @@ fn lifting_the_fingers_of_a_pinch_leaves_the_zoom_where_it_was() {
         assert_eq!(h.app.ui.module, ModuleId::Develop);
     }
 }
+
+/// Settings laid over the grid takes the finger's drag: the grid behind it doesn't move (the
+/// grid's scroll-ahead takes a scroll over its rectangle only when nothing covers it there).
+#[test]
+fn a_drag_on_settings_over_the_grid_leaves_the_grid_alone() {
+    let mut h = library();
+    let mut w = Winit::default();
+    let grid = rect(&h, "grid:scroll").expect("the grid");
+    h.app.ui.dialog = Some(crate::state::Dialog::Settings { tab: "general".into() });
+    h.settle(SETTLE);
+    let top = h.app.grid_scroll.unwrap_or(0.0);
+    let start = grid.center() + vec2(0.0, grid.height() * 0.25);
+    w.touch(&mut h, 1, TouchPhase::Start, start);
+    h.step();
+    let mut finger = 0.0f32;
+    for _ in 0..12 {
+        for _ in 0..3 {
+            finger += 4.0;
+            w.touch(&mut h, 1, TouchPhase::Move, start - vec2(0.0, finger));
+        }
+        h.step();
+    }
+    w.touch(&mut h, 1, TouchPhase::End, start - vec2(0.0, finger));
+    h.settle(SETTLE);
+    assert_eq!(h.app.grid_scroll.unwrap_or(0.0), top, "the grid behind Settings moved");
+    assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::Settings { .. })), "Settings is still open");
+}
