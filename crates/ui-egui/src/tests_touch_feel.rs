@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use crate::headless::Headless;
 use crate::module::ModuleId;
+use crate::state::Zoom;
 use crate::{LccApp, Services};
 
 const T: Duration = Duration::from_secs(20);
@@ -55,6 +56,11 @@ fn viewer() -> Headless {
 
 fn press(pos: Pos2, pressed: bool) -> Event {
     Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }
+}
+
+/// How wide the photo is drawn (points).
+fn shown_w(h: &Headless) -> f32 {
+    h.app.image_rect.expect("the photo is drawn").width()
 }
 
 /// The events egui-winit makes of a phone's touches: every touch as itself, and the first finger
@@ -237,4 +243,62 @@ fn the_viewer_swipe_keeps_the_photo_under_the_finger() {
     let last = *seen.last().unwrap();
     h.events.extend([touch(1, TouchPhase::End, start - vec2(last.0, 0.0)), press(start - vec2(last.0, 0.0), false), Event::PointerGone]);
     h.settle(SETTLE);
+}
+
+/// Lifting the fingers of a pinch leaves the zoom where the pinch left it: zooming in or out,
+/// whichever finger lifts first, the other moving on a little before it lifts too (as a hand does),
+/// with egui-winit's pointer following the first finger down (and the next one once it lifts).
+#[test]
+fn lifting_the_fingers_of_a_pinch_leaves_the_zoom_where_it_was() {
+    for (first_up, from, to) in [(2u64, 30.0, 120.0), (1, 30.0, 120.0), (2, 120.0, 40.0), (1, 120.0, 40.0)] {
+        let mut h = viewer();
+        if from > to {
+            // zoomed in first, so a pinch in has somewhere to go
+            h.app.ui.zoom = Zoom::Percent(200.0);
+            h.settle(SETTLE);
+        }
+        let mut w = Winit::default();
+        let mid = h.app.canvas_rect.expect("the photo's pane").center();
+        let at = |d: f32| (mid - vec2(d / 2.0, 0.0), mid + vec2(d / 2.0, 0.0));
+        let (a, b) = at(from);
+        w.touch(&mut h, 1, TouchPhase::Start, a);
+        h.step();
+        w.touch(&mut h, 2, TouchPhase::Start, b);
+        h.step();
+        // two touch moves a frame
+        let (mut pa, mut pb) = (a, b);
+        for i in 1..=16 {
+            (pa, pb) = at(from + (to - from) * i as f32 / 16.0);
+            w.touch(&mut h, 1, TouchPhase::Move, pa);
+            w.touch(&mut h, 2, TouchPhase::Move, pb);
+            if i % 2 == 0 {
+                h.step();
+            }
+        }
+        h.step();
+        let pinched = (h.app.ui.zoom, shown_w(&h));
+        assert_ne!(pinched.0, Zoom::Fit, "the pinch zoomed");
+        let (up, stay) = if first_up == 1 { ((1, pa), (2, pb)) } else { ((2, pb), (1, pa)) };
+        // the first finger lifts in the same frame as a last move of both
+        w.touch(&mut h, stay.0, TouchPhase::Move, stay.1 + vec2(1.0, 0.5));
+        w.touch(&mut h, up.0, TouchPhase::Move, up.1 + vec2(2.0, 1.0));
+        w.touch(&mut h, up.0, TouchPhase::End, up.1 + vec2(2.0, 1.0));
+        h.step();
+        let one = (h.app.ui.zoom, shown_w(&h));
+        let mut p = stay.1 + vec2(1.0, 0.5);
+        for _ in 0..6 {
+            p += vec2(6.0, 3.0);
+            w.touch(&mut h, stay.0, TouchPhase::Move, p);
+            h.step();
+        }
+        w.touch(&mut h, stay.0, TouchPhase::End, p);
+        h.step();
+        h.settle(SETTLE);
+        let after = (h.app.ui.zoom, shown_w(&h));
+        let what = format!("finger {first_up} first, {from} → {to}: pinched {pinched:?}, one up {one:?}, both up {after:?}");
+        assert_eq!(one.0, pinched.0, "{what}");
+        assert_eq!(after.0, pinched.0, "{what}");
+        assert!((after.1 - pinched.1).abs() < 0.5, "the photo is drawn at the same size: {what}");
+        assert_eq!(h.app.ui.module, ModuleId::Develop);
+    }
 }
