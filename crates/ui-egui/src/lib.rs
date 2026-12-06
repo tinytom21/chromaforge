@@ -423,10 +423,6 @@ mod tests_panels;
 #[cfg(test)]
 mod tests_phone_viewer_memory;
 #[cfg(test)]
-mod tests_sync_linger;
-#[cfg(test)]
-mod tests_touch_feel;
-#[cfg(test)]
 mod tests_pickers;
 #[cfg(test)]
 mod tests_pixel_shift;
@@ -519,6 +515,8 @@ mod tests_switch_library;
 #[cfg(test)]
 mod tests_sync;
 #[cfg(test)]
+mod tests_sync_linger;
+#[cfg(test)]
 mod tests_sync_onboarding;
 #[cfg(test)]
 mod tests_tallies;
@@ -538,6 +536,8 @@ mod tests_tool_pan;
 mod tests_tool_profiles;
 #[cfg(test)]
 mod tests_tool_row;
+#[cfg(test)]
+mod tests_touch_feel;
 #[cfg(test)]
 mod tests_trim_memory;
 #[cfg(test)]
@@ -1131,6 +1131,8 @@ pub struct LccApp {
     pub(crate) nav_buttons: Vec<egui::PointerButton>,
     /// Puts back mouse-button releases the window integration dropped (see `pointer_repair`).
     pointer_repair: pointer_repair::PointerRepair,
+    /// Ends the press of a touch the system cancelled, with no click (see `pointer_repair`).
+    touch_cancel: pointer_repair::TouchCancel,
     styled: bool,
     /// The language the installed fonts were built for: the CJK fallback order follows the UI
     /// language's script, so switching language reinstalls them.
@@ -1557,6 +1559,7 @@ impl LccApp {
             synthetic_mods_release: false,
             nav_buttons: vec![],
             pointer_repair: pointer_repair::PointerRepair::default(),
+            touch_cancel: pointer_repair::TouchCancel::default(),
             styled: false,
             font_language: i18n::Locale::En,
             chinese_font: None,
@@ -3219,6 +3222,8 @@ impl LccApp {
         self.take_nav_buttons(raw);
         drop_space_repeats(raw);
         modern::after_input(self, raw);
+        // (on what egui gets: the Modern layout's scroller holds presses back)
+        self.touch_cancel.end(raw);
         view_state::mirror_input(self, raw);
     }
 
