@@ -42,6 +42,10 @@ fn exec(h: &mut Headless, command: &str, params: Value) -> Value {
 fn phone() -> Headless {
     let budget = lcc_engine::memory::set_budget(PHONE_RAM / 8);
     let shares = lcc_engine::memory::shares(budget, true);
+    // what a phone build sets (`cfg!(target_os = "android")`)
+    crate::region::set_screen_sized(true);
+    lcc_engine::gpu::set_view_source_share(lcc_engine::memory::PHONE_VIEW_SOURCE_SHARE);
+    lcc_engine::gpu::set_nr_band_cap(Some(lcc_engine::memory::nr_band_cap(budget)));
     let mut session = lcc_engine::Session::with_demo();
     let raw_look = std::sync::Arc::new(lcc_develop::DevelopSettings::for_raw(5500.0, 0.0));
     let ids: Vec<_> = session.catalog.photos().map(|p| p.id).collect();
@@ -135,7 +139,8 @@ fn measure_phone_viewer() {
     phases.push(phase(&h, "fit again"));
 
     let screen = h.view.ctx.content_rect().size() * h.view.ctx.pixels_per_point();
-    let out = json!({"screen": [screen.x, screen.y], "phases": phases});
+    let full = h.app.session.catalog.photo(next).map_or(0, |p| u64::from(p.width) * u64::from(p.height) * 12);
+    let out = json!({"screen": [screen.x, screen.y], "phases": phases, "fullSourceBytes": full});
     if std::env::var_os(CHILD).is_none() {
         print_table(&out);
     }
@@ -172,8 +177,9 @@ fn print_table(out: &Value) {
 }
 
 /// The phone viewer's GPU memory follows the screen, not the photo: opening a photo, preparing its neighbours, a
-/// swipe and a zoom to 1:1 each peak at no more than [`K_SCREENS`] screens' worth of float RGBA pixels in the
-/// renderer's pool.
+/// swipe and the return to Fit each peak at no more than [`K_FIT`] screens' worth of float RGBA pixels in the
+/// renderer's pool, and a zoom to 1:1 at no more than [`K_ZOOM`] of them besides the photo's full-size upload, which
+/// the zoomed view's windows are cut from.
 #[test]
 fn the_phone_viewer_holds_gpu_memory_in_proportion_to_the_screen() {
     let out = std::process::Command::new(std::env::current_exe().expect("the test binary"))
@@ -183,21 +189,28 @@ fn the_phone_viewer_holds_gpu_memory_in_proportion_to_the_screen() {
         .expect("the child test run");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "the measurement failed: {:?}\n{stdout}\n{}", out.status, String::from_utf8_lossy(&out.stderr));
-    let line = stdout.lines().find_map(|l| l.strip_prefix(RESULT)).expect("the child's result");
+    // (the harness may have written the test's name on the same line)
+    let line = stdout.lines().find_map(|l| l.split_once(RESULT).map(|(_, r)| r)).expect("the child's result");
     let result: Value = serde_json::from_str(line).expect("its JSON");
     if result.is_null() {
         lcc_testkit::skip!(Gpu, "no GPU adapter");
         return;
     }
     print_table(&result);
-    let screen = (SCREEN_PX[0] * SCREEN_PX[1]) as u64;
-    // float RGBA: what one screen-sized buffer of the pipeline's widest kind holds
-    let limit = K_SCREENS * screen * 16;
+    // float RGBA: one screen-sized buffer of the pipeline's widest kind
+    let screen = (SCREEN_PX[0] * SCREEN_PX[1]) as u64 * 16;
     for p in result["phases"].as_array().into_iter().flatten() {
         let peak = p["peakAllocated"].as_u64().unwrap_or(u64::MAX);
-        assert!(peak <= limit, "{}: the pool peaked at {} MB, over {K_SCREENS} screens' worth ({} MB): {p}", p["phase"], peak >> 20, limit >> 20);
+        let (k, extra) = if p["phase"] == "zoom 1:1" { (K_ZOOM, result["fullSourceBytes"].as_u64().unwrap_or(0)) } else { (K_FIT, 0) };
+        let limit = k * screen + extra;
+        assert!(peak <= limit, "{}: the pool peaked at {} MB, over {k} screens' worth ({} MB): {p}", p["phase"], peak >> 20, limit >> 20);
     }
 }
 
-/// See [`the_phone_viewer_holds_gpu_memory_in_proportion_to_the_screen`].
-const K_SCREENS: u64 = 40;
+/// Screens' worth of float RGBA a view at Fit may peak at: a render of the drawn size (its stages, the colour noise
+/// reduction's bands), the 2560 px preview it samples from and a neighbour's render beside it. Measured: 3.6-5.2
+/// (the 2560 px whole-frame renders before held up to 17.7 at a swipe).
+const K_FIT: u64 = 6;
+/// Screens' worth a zoom to 1:1 may peak at besides the full-size upload: its tiles (each the screen's size and more,
+/// with the margin the wide stages need) rendering side by side. Measured: 15 (32 before).
+const K_ZOOM: u64 = 18;
