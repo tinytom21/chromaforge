@@ -23,6 +23,7 @@ pub(crate) fn buffer_init(
         usage: usage | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
+    crate::diag::wrote_buffer(padded.len());
     queue.write_buffer(&buffer, 0, &padded);
     buffer
 }

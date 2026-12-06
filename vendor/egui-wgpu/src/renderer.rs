@@ -683,6 +683,7 @@ impl Renderer {
 
         let queue_write_data_to_texture = |texture, origin| {
             profiling::scope!("write_texture");
+            crate::diag::texture_written(data_bytes.len());
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture,
@@ -735,6 +736,7 @@ impl Renderer {
             )
         } else {
             // allocate a new texture
+            crate::diag::texture_created(u64::from(width) * u64::from(height) * 4);
             let texture = {
                 profiling::scope!("create_texture");
                 device.create_texture(&wgpu::TextureDescriptor {
@@ -977,6 +979,7 @@ impl Renderer {
         };
         if uniform_buffer_content != self.previous_uniform_buffer_content {
             profiling::scope!("update uniforms");
+            crate::diag::uniform_written();
             queue.write_buffer(
                 &self.uniform_buffer,
                 0,
@@ -1017,8 +1020,10 @@ impl Renderer {
                 self.index_buffer.capacity =
                     (self.index_buffer.capacity * 2).at_least(required_index_buffer_size);
                 self.index_buffer.buffer = create_index_buffer(device, self.index_buffer.capacity);
+                crate::diag::index_capacity(self.index_buffer.capacity);
             }
 
+            crate::diag::mesh_written(required_index_buffer_size as usize);
             let index_buffer_staging = queue.write_buffer_with(
                 &self.index_buffer.buffer,
                 0,
@@ -1065,8 +1070,10 @@ impl Renderer {
                     (self.vertex_buffer.capacity * 2).at_least(required_vertex_buffer_size);
                 self.vertex_buffer.buffer =
                     create_vertex_buffer(device, self.vertex_buffer.capacity);
+                crate::diag::vertex_capacity(self.vertex_buffer.capacity);
             }
 
+            crate::diag::mesh_written(required_vertex_buffer_size as usize);
             let vertex_buffer_staging = queue.write_buffer_with(
                 &self.vertex_buffer.buffer,
                 0,

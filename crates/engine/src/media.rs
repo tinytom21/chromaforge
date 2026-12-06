@@ -1621,6 +1621,63 @@ impl RenderJob {
         result
     }
 
+    /// (Diagnostics.) This grid thumbnail job found nothing in the cache under its key: count why, and say so in the
+    /// log for the first few. Returns the reason for [`Self::note_thumb_source`].
+    fn note_thumb_miss(&self, cache: &Arc<PreviewCache>, key: Hash128) -> (crate::diag::Miss, bool, Option<(usize, usize)>) {
+        use crate::diag::Miss;
+        let bucket = self.kept.as_ref().map_or(0, |k| k.bucket);
+        let alias = self.latest.as_ref().map_or(key, |(_, a)| *a);
+        let stored = cache.has(alias);
+        let dims = cache.dims(alias);
+        let reason = match dims {
+            _ if !stored => Miss::Missing,
+            Some((w, h)) if bucket > 0 && w.max(h) < bucket => Miss::WrongSize,
+            _ => Miss::KeyChanged,
+        };
+        crate::diag::miss(reason);
+        (reason, stored, dims)
+    }
+
+    /// (Diagnostics.) `source` was decoded for this grid thumbnail job after `note` ([`Self::note_thumb_miss`]): count
+    /// it by where it came from, and log the first few misses in detail (`lcc-thumb`).
+    fn note_thumb_source(&self, note: (crate::diag::Miss, bool, Option<(usize, usize)>), source: &DecodedSource) {
+        use crate::diag::{Miss, SourceKind};
+        let (kind, shared) = match &self.source {
+            SourceRef::Loaded(_) | SourceRef::Fit { .. } => (SourceKind::Memory, true),
+            SourceRef::Smart { path } => (crate::diag::proxy_kind(path), false),
+            SourceRef::File { fallback, .. } if source.from_proxy => {
+                (fallback.as_deref().map_or(SourceKind::SmartPreview, crate::diag::proxy_kind), false)
+            }
+            SourceRef::File { .. } => (SourceKind::Original, false),
+            _ => (SourceKind::Other, false),
+        };
+        let (w, h) = (source.image.width, source.image.height);
+        crate::diag::decoded(kind, if shared { 0 } else { w * h });
+        if crate::diag::detail_allowed() {
+            let (reason, stored, dims) = note;
+            let name = match reason {
+                Miss::Missing => "missing",
+                Miss::KeyChanged => "key-changed",
+                Miss::WrongSize => "wrong-size",
+                Miss::Other => "other",
+            };
+            let from = match kind {
+                SourceKind::Original => "original",
+                SourceKind::SmartPreview => "smart-preview",
+                SourceKind::ThumbProxy => "thumb-proxy",
+                SourceKind::Memory => "memory",
+                SourceKind::Other => "other",
+            };
+            let (bucket, version) = self.kept.as_ref().map_or((0, 0), |k| (k.bucket, k.version));
+            log::info!(
+                target: "lcc-thumb",
+                "lcc-thumb miss photo={} reason={name} stored_latest={stored} stored_dims={dims:?} want_bucket={bucket} want_render_version={version} (current {RENDER_CACHE_VERSION}) source={from} decoded={w}x{h} {}MB",
+                self.photo.0,
+                (w * h * 12) >> 20
+            );
+        }
+    }
+
     /// This job's result when it fails with `e`.
     fn failed(&self, e: String) -> RenderResult {
         RenderResult {
@@ -1692,6 +1749,7 @@ impl RenderJob {
         if let Some((cache, key)) = &self.cache
             && let Some(img) = cache.get_at(self.cache_generation, *key)
         {
+            crate::diag::hit(crate::diag::Hit::Stored);
             if let Some(kept) = &self.kept {
                 kept.keep(*key, img.clone());
             }
@@ -1737,6 +1795,8 @@ impl RenderJob {
             };
         }
         let was_loaded = matches!(self.source, SourceRef::Loaded(_));
+        // (diagnostics: a grid thumbnail that is not in the cache, and why)
+        let miss_note = self.cache.as_ref().map(|(c, k)| self.note_thumb_miss(c, *k));
         // (a source this job decoded goes back for the session to keep, unless the job says not to)
         let keep_source = !was_loaded && !self.discard_source;
         // The app is closing (issue #620): nobody is left to show this, and quitting waits for the
@@ -1751,6 +1811,12 @@ impl RenderJob {
                 RenderResult { loaded: keep_source.then_some(source), ..self.failed(SUPERSEDED.into()) }
             }
             Ok(source) => {
+                // (diagnostics: what this job decoded and holds while it renders; a source taken from memory is shared)
+                let _held = (!was_loaded).then(|| crate::diag::hold_source(source.bytes()));
+                let _scratch = miss_note.is_some().then(|| crate::diag::hold_work(source.image.data.len() * 12));
+                if let Some(note) = miss_note {
+                    self.note_thumb_source(note, &source);
+                }
                 // the plain picture, or (Denoise amount above 0 and a denoised picture cached) the mix the amount asks for
                 let src = &source.image_for(self.settings.denoise_amount());
                 // (the result if the transparency can't follow the render, made before `self.info` moves)
@@ -2224,6 +2290,7 @@ impl QuickJob {
                 if let Some(kept) = kept {
                     kept.keep(*k, img.clone());
                 }
+                crate::diag::hit(crate::diag::Hit::Stored);
                 return done(rendered(fitted(img)), Some(QuickSource::Cached), want);
             }
         }
@@ -2248,12 +2315,14 @@ impl QuickJob {
             _ => true,
         };
         if let Some((img, have)) = latest.iter().find(|(_, have)| exact(have)) {
+            crate::diag::hit(crate::diag::Hit::Latest);
             return done(rendered(fitted(img.clone())), Some(QuickSource::Last), *have);
         }
         if let Some(job) = self.small.as_deref()
             && let Some((cache, k)) = &job.cache
             && let Some(img) = cache.get_at(job.cache_generation, *k)
         {
+            crate::diag::hit(crate::diag::Hit::Stored);
             return done(rendered(Arc::unwrap_or_clone(img)), Some(QuickSource::Small), want.or(job.placement));
         }
         if let Some((img, have)) = latest.into_iter().next() {
@@ -2271,9 +2340,11 @@ impl QuickJob {
                 if let Some(kept) = kept.filter(|_| self.embedded_on_disk) {
                     kept.keep(*k, img.clone());
                 }
+                crate::diag::hit(crate::diag::Hit::EmbeddedCached);
                 return done(rendered(Arc::unwrap_or_clone(img)), Some(QuickSource::Embedded), want);
             }
             if let Some(image) = loader(path, *edge) {
+                crate::diag::embedded_decoded(image.width * image.height);
                 if let Some((cache, k)) = &self.embedded_cache {
                     if self.embedded_on_disk {
                         let img = Arc::new(image.clone());

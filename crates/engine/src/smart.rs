@@ -580,9 +580,22 @@ pub fn is_stale_for(path: &Path, look: bool) -> bool {
     }
     let Some(rest) = head.strip_prefix(MAGIC) else { return false };
     let Some(nl) = rest.iter().position(|b| *b == b'\n') else { return false };
-    rest.get(..nl).and_then(|h| serde_json::from_slice::<serde_json::Value>(h).ok()).is_some_and(|h| {
-        header_encode_version(&h) < ENCODE_VERSION || (look && header_look_version(&h) < u64::from(crate::camera_preview::LOOK_VERSION))
-    })
+    let stale = rest.get(..nl).and_then(|h| serde_json::from_slice::<serde_json::Value>(h).ok()).is_some_and(|h| {
+        let stale = header_encode_version(&h) < ENCODE_VERSION || (look && header_look_version(&h) < u64::from(crate::camera_preview::LOOK_VERSION));
+        if stale && crate::diag::detail_allowed() {
+            log::info!(
+                target: "lcc-thumb",
+                "lcc-thumb stale proxy {} stored encode={} look={} want encode={ENCODE_VERSION} look={} (look checked: {look})",
+                path.display(),
+                header_encode_version(&h),
+                header_look_version(&h),
+                crate::camera_preview::LOOK_VERSION
+            );
+        }
+        stale
+    });
+    crate::diag::proxy_checked(stale);
+    stale
 }
 
 /// [`is_stale_for`] for a photo that takes the per-file camera look: both conditions apply.

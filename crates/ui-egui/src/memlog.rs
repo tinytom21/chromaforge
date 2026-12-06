@@ -22,8 +22,34 @@
 //!   most per view, the grid's kept thumbnails, the render workers and the idle trim's delay;
 //! - `jobs`: render jobs queued, in flight (queued or running), running on a worker, workers alive;
 //! - `ui`: the view, the zoom in percent and the active photo's pixels.
+//!
+//! Added for the GPU / heap measurement (all `since the last line`, `dt` the seconds it covers):
+//! - `dt`: seconds since the previous line, the span the `up` and `thumb` counts cover;
+//! - `up`: bytes passed to the GPU. `wbuf` our `Queue::write_buffer` bytes/calls, `stage` our staged copies bytes/calls,
+//!   `etex` egui-wgpu's `write_texture` bytes (MB)/calls, `enew` egui textures created count/MB (RGBA8), `emesh` its
+//!   vertex+index bytes (MB), `eunif` uniform writes, `ebuf` vertex/index buffer reallocations, `vtx`, `idx` the
+//!   vertex and index buffers' capacity now (MB). The `e*` and `vtx`/`idx` fields need the host to hand over egui-wgpu's
+//!   probe ([`set_egui_probe`]); without it they are absent;
+//! - `surf`: the window in pixels, and `est` MB of three RGBA8 swapchain images (an estimate; the driver's real
+//!   swapchain memory is not visible to wgpu);
+//! - `gpuapi[name=...]`: per device wgpu knows (`window` = eframe's, `renderer` = ours when it made its own): `buf`/`tex`/`bg`
+//!   live buffers, textures, bind groups; `bufmem`/`texmem` MB wgpu-hal attributes to them; `allocs` memory allocations;
+//!   `alloc` MB of the Vulkan allocator's live allocations, `reserved` MB it holds in blocks, `blocks` their number;
+//! - `thumb`: grid thumbnail lookups. `hit` stored/latest/embedded (the thumbnail cache found it: exact key, the photo's
+//!   latest of other settings, the camera preview cached); `miss` missing/key/size/other (a render job found no thumbnail
+//!   of its key: nothing stored, stored under another key, stored smaller, other); `dec` the sources decoded for a
+//!   miss, `orig`, `smart`, `tproxy` (a synced `Thumbnails` file), `mem` (taken from memory, count only), `other` (video poster, demo) each `count/MB` (3 x f32
+//!   per pixel), `emb` camera JPEGs decoded `count/MB`, `max` the biggest decode in MB; `stale` proxy file checks
+//!   (`smart::is_stale_for`) `stale/checked`;
+//! - in `jobs`: `src` decoded sources held by running jobs count/MB (peak MB since the last line), `scratch` an estimate
+//!   of the render's working copy of that source MB (peak).
+//!
+//! A second log, `lcc-gpu` every 10 s: per device the allocator's totals, its allocations by label, and the largest
+//! single ones. And `lcc-thumb` lines: the first 20 thumbnail misses and stale proxies, each with what it found.
 
 use std::fmt::Write as _;
+use std::sync::OnceLock;
+
 use web_time::Instant;
 
 use crate::LccApp;
@@ -37,6 +63,21 @@ const JUMP: u64 = 100 << 20;
 /// The log's target (the Android app gives it a logcat tag of its own).
 pub const TARGET: &str = "lcc-mem";
 
+/// The log's target for the GPU allocator report.
+pub const GPU_TARGET: &str = "lcc-gpu";
+/// How often the allocator report is logged.
+const GPU_EVERY_S: f32 = 10.0;
+
+/// What a host hands over to read egui-wgpu's counters: (traffic since the last call, buffer capacities now), see
+/// `egui_wgpu::diag::take` and `gauges`.
+pub type EguiProbe = fn() -> ([u64; 7], [u64; 2]);
+static EGUI_PROBE: OnceLock<EguiProbe> = OnceLock::new();
+
+/// Hand over egui-wgpu's counters (the host links egui-wgpu, this crate does not).
+pub fn set_egui_probe(probe: EguiProbe) {
+    let _ = EGUI_PROBE.set(probe);
+}
+
 /// When the next line is due.
 pub struct MemLog {
     enabled: bool,
@@ -44,6 +85,9 @@ pub struct MemLog {
     last_line: Option<Instant>,
     last_peek: Option<Instant>,
     last_rss: u64,
+    last_gpu: Option<Instant>,
+    /// Seconds since the previous line (what its counters cover).
+    dt_ms: u64,
 }
 
 impl Default for MemLog {
@@ -54,13 +98,44 @@ impl Default for MemLog {
             Some(_) => true,
             None => cfg!(target_os = "android"),
         };
-        MemLog { enabled, start: Instant::now(), last_line: None, last_peek: None, last_rss: 0 }
+        MemLog { enabled, start: Instant::now(), last_line: None, last_peek: None, last_rss: 0, last_gpu: None, dt_ms: 0 }
     }
 }
 
 /// The MB of `bytes`.
 fn mb(bytes: impl TryInto<u64>) -> u64 {
     bytes.try_into().unwrap_or(u64::MAX) >> 20
+}
+
+/// MB with a decimal (for the small ones).
+fn mbf(bytes: u64) -> String {
+    format!("{:.1}", bytes as f64 / f64::from(1 << 20))
+}
+
+/// The `lcc-gpu` lines: per device, the allocator's totals, its allocations by label (largest first) and the largest
+/// single allocations.
+fn gpu_lines() -> Vec<String> {
+    let mut lines = Vec::new();
+    for s in lcc_engine::gpu::diag::snapshot(true, 12) {
+        let mut o = format!("dev={} ", s.name);
+        if let Some((alloc, reserved, blocks, n)) = s.report {
+            let _ = write!(o, "alloc={}MB reserved={}MB blocks={blocks} allocs={n} ", mbf(alloc), mbf(reserved));
+        } else {
+            o.push_str("allocator-report=none ");
+        }
+        o.push_str("groups[");
+        for (label, bytes, n) in s.groups.iter().take(16) {
+            let _ = write!(o, "{label}={}MB/{n} ", mbf(*bytes));
+        }
+        o.push_str("] top[");
+        for (label, bytes) in &s.top {
+            let label = if label.is_empty() { "(unlabeled)" } else { label };
+            let _ = write!(o, "{label}={}MB ", mbf(*bytes));
+        }
+        o.push(']');
+        lines.push(o);
+    }
+    lines
 }
 
 /// A `Key:  123 kB` line of a `/proc` file, in bytes.
@@ -93,17 +168,24 @@ impl LccApp {
         if !due && rss.abs_diff(self.memlog.last_rss) < JUMP {
             return;
         }
+        self.memlog.dt_ms = self.memlog.last_line.map_or(0, |t| now.duration_since(t).as_millis() as u64);
         self.memlog.last_line = Some(now);
         self.memlog.last_rss = rss;
         let line = self.memlog_line(ctx);
         log::info!(target: TARGET, "{TARGET} {line}");
+        if self.memlog.last_gpu.is_none_or(|t| now.duration_since(t).as_secs_f32() >= GPU_EVERY_S) {
+            self.memlog.last_gpu = Some(now);
+            for line in gpu_lines() {
+                log::info!(target: GPU_TARGET, "{GPU_TARGET} {line}");
+            }
+        }
     }
 
     /// The line itself (see the module's docs).
     pub(crate) fn memlog_line(&self, ctx: &egui::Context) -> String {
         let mut o = String::with_capacity(900);
         let t = self.memlog.start.elapsed().as_secs();
-        let _ = write!(o, "t={t}s ");
+        let _ = write!(o, "t={t}s dt={:.1} ", self.memlog.dt_ms as f64 / 1000.0);
         let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
         let f = |k: &str| kb_field(&status, k).map_or(0, mb);
         let _ = write!(o, "proc[rss={} anon={} file={} swap={}] ", f("VmRSS"), f("RssAnon"), f("RssFile"), f("VmSwap"));
@@ -179,7 +261,79 @@ impl LccApp {
             l.workers,
             crate::render::idle_trim().as_millis()
         );
-        let _ = write!(o, "jobs[queued={} inflight={} running={} workers={}] ", r.queued, r.in_flight, r.running, r.workers);
+        let d = lcc_engine::diag::take();
+        let _ = write!(
+            o,
+            "jobs[queued={} inflight={} running={} workers={} src={}/{} peak={} scratch={} peak={}] ",
+            r.queued,
+            r.in_flight,
+            r.running,
+            r.workers,
+            d.inflight_sources,
+            mb(d.inflight_bytes),
+            mb(d.inflight_peak),
+            mb(d.work_bytes),
+            mb(d.work_peak)
+        );
+        let _ = write!(
+            o,
+            "thumb[hit={}/{}/{} miss={}/{}/{}/{} dec: orig={}/{} smart={}/{} tproxy={}/{} mem={} other={} emb={}/{} max={} stale={}/{}] ",
+            d.hits[0],
+            d.hits[1],
+            d.hits[2],
+            d.misses[0],
+            d.misses[1],
+            d.misses[2],
+            d.misses[3],
+            d.decodes[0][0],
+            mb(d.decodes[0][2]),
+            d.decodes[1][0],
+            mb(d.decodes[1][2]),
+            d.decodes[2][0],
+            mb(d.decodes[2][2]),
+            d.decodes[3][0],
+            d.decodes[4][0],
+            d.embedded[0],
+            mb(d.embedded[2]),
+            mb(d.biggest),
+            d.proxy_checks[1],
+            d.proxy_checks[0]
+        );
+        let [wb, wb_calls, st, st_calls] = lcc_engine::gpu::diag::take_traffic();
+        let _ = write!(o, "up[wbuf={}/{wb_calls} stage={}/{st_calls}", mbf(wb), mbf(st));
+        if let Some(probe) = EGUI_PROBE.get() {
+            let ([tex, tex_calls, new, new_bytes, mesh, unif, reallocs], [vtx, idx]) = probe();
+            let _ = write!(
+                o,
+                " etex={}/{tex_calls} enew={new}/{} emesh={} eunif={unif} ebuf={reallocs} vtx={} idx={}",
+                mbf(tex),
+                mbf(new_bytes),
+                mbf(mesh),
+                mbf(vtx),
+                mbf(idx)
+            );
+        }
+        o.push_str("] ");
+        let screen = ctx.content_rect().size() * ctx.pixels_per_point();
+        let (sw, sh) = (screen.x.round() as u64, screen.y.round() as u64);
+        let _ = write!(o, "surf[{sw}x{sh} est={}] ", mbf(sw * sh * 4 * 3));
+        for s in lcc_engine::gpu::diag::snapshot(false, 0) {
+            let _ = write!(
+                o,
+                "gpuapi[{}: buf={} tex={} bg={} bufmem={} texmem={} allocs={}",
+                s.name,
+                s.buffers,
+                s.textures,
+                s.bind_groups,
+                mbf(s.buffer_memory.max(0) as u64),
+                mbf(s.texture_memory.max(0) as u64),
+                s.memory_allocations
+            );
+            if let Some((alloc, reserved, blocks, _)) = s.report {
+                let _ = write!(o, " alloc={} reserved={} blocks={blocks}", mbf(alloc), mbf(reserved));
+            }
+            o.push_str("] ");
+        }
 
         let photo =
             self.session.active().and_then(|id| self.session.catalog.photo(id)).map_or("-".to_string(), |p| format!("{}x{}", p.width, p.height));

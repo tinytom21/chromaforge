@@ -17,20 +17,37 @@ const EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// The tag of the memory diagnostic log's lines in logcat (`adb logcat -s lcc-mem`): the target
 /// `lcc_ui_egui::memlog` logs under.
 const MEMLOG_TAG: &str = "lcc-mem";
+/// The GPU allocator report's (`adb logcat -s lcc-gpu`) and the thumbnail lookups' (`-s lcc-thumb`) tags.
+const GPULOG_TAG: &str = "lcc-gpu";
+const THUMBLOG_TAG: &str = "lcc-thumb";
 
 /// Logcat gets everything under the app's own tag, and the memory diagnostic log (target
 /// [`MEMLOG_TAG`]) under a tag of its own, so it can be read alone.
 struct Logger {
     app: android_logger::AndroidLogger,
     mem: android_logger::AndroidLogger,
+    gpu: android_logger::AndroidLogger,
+    thumb: android_logger::AndroidLogger,
+}
+
+impl Logger {
+    /// The logger a record's target goes to: one of the diagnostic logs' own, else the app's.
+    fn of(&self, target: &str) -> &android_logger::AndroidLogger {
+        match target {
+            MEMLOG_TAG => &self.mem,
+            GPULOG_TAG => &self.gpu,
+            THUMBLOG_TAG => &self.thumb,
+            _ => &self.app,
+        }
+    }
 }
 
 impl log::Log for Logger {
     fn enabled(&self, m: &log::Metadata) -> bool {
-        if m.target() == MEMLOG_TAG { self.mem.enabled(m) } else { self.app.enabled(m) }
+        self.of(m.target()).enabled(m)
     }
     fn log(&self, r: &log::Record) {
-        if r.target() == MEMLOG_TAG { self.mem.log(r) } else { self.app.log(r) }
+        self.of(r.target()).log(r)
     }
     fn flush(&self) {}
 }
@@ -40,6 +57,8 @@ fn init_logging() {
     let logger: &'static Logger = Box::leak(Box::new(Logger {
         app: android_logger::AndroidLogger::new(config(lcc_brand::BINARY)),
         mem: android_logger::AndroidLogger::new(config(MEMLOG_TAG)),
+        gpu: android_logger::AndroidLogger::new(config(GPULOG_TAG)),
+        thumb: android_logger::AndroidLogger::new(config(THUMBLOG_TAG)),
     }));
     if log::set_logger(logger).is_ok() {
         log::set_max_level(log::LevelFilter::Info);
@@ -99,6 +118,11 @@ pub fn main(activity: AndroidApp) {
         lcc_brand::DISPLAY_NAME,
         options,
         Box::new(move |cc| {
+            // (the memory diagnostics: the window's device, and egui-wgpu's upload counters)
+            if let Some(rs) = &cc.wgpu_render_state {
+                lcc_engine::gpu::diag::note_device("window", rs.device.clone());
+            }
+            lcc_ui_egui::memlog::set_egui_probe(|| (eframe::egui_wgpu::diag::take(), eframe::egui_wgpu::diag::gauges()));
             let (session, problem) = open_session(library);
             if let Some(h) = &host {
                 h.set_copy_progress(Arc::new(crate::copies::CopyRows::new(session.activity.clone())));

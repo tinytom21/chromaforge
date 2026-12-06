@@ -32,6 +32,7 @@ use lcc_develop::DevelopSettings;
 use lcc_pipeline::{RenderRequest, Rendered, SourceInfo, StageCache};
 use lcc_raster::Rgb32f;
 
+pub mod diag;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod ai;
 #[cfg(not(target_arch = "wasm32"))]
@@ -1307,6 +1308,7 @@ pub fn offer_window_device(device: wgpu::Device, queue: wgpu::Queue, adapter: &w
     cards::set_screen(cards::ScreenCard::of(&info));
     backend::note_window_backend(info.backend);
     let vram = lcc_gpumem::adapter_memory(adapter);
+    diag::note_device("window", device.clone());
     *WINDOW_DEVICE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(WindowDevice { device, queue, info, vram });
 }
 

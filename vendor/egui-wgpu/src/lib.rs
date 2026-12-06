@@ -18,6 +18,7 @@
 
 pub use wgpu;
 
+pub mod diag;
 /// Low-level painting of [`egui`](https://github.com/emilk/egui) on [`wgpu`].
 mod renderer;
 

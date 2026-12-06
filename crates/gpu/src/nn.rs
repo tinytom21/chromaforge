@@ -1071,6 +1071,7 @@ impl NetRunner {
             d.device.push_error_scope(wgpu::ErrorFilter::Validation),
             d.device.push_error_scope(wgpu::ErrorFilter::Internal),
         ];
+        crate::diag::wrote_buffer(std::mem::size_of_val(&nhwc[..]));
         d.queue.write_buffer(&w.input, 0, bytemuck::cast_slice(&nhwc));
         let mut enc = d.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         {

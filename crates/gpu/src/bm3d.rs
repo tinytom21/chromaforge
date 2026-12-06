@@ -361,6 +361,7 @@ impl Bm3dGpu {
             d.device.push_error_scope(wgpu::ErrorFilter::Validation),
             d.device.push_error_scope(wgpu::ErrorFilter::Internal),
         ];
+        crate::diag::wrote_buffer(std::mem::size_of_val(y));
         d.queue.write_buffer(&w.y, 0, bytemuck::cast_slice(y));
         d.queue.write_buffer(&w.first, 0, bytemuck::bytes_of(&uniforms(p.tau1 * var, 0)));
         d.queue.write_buffer(&w.second, 0, bytemuck::bytes_of(&uniforms(p.tau2 * var, 1)));

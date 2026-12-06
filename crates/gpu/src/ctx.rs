@@ -1135,7 +1135,7 @@ impl Gpu {
             None => {
                 let created = self.checked(size, || {
                     self.device.create_buffer(&wgpu::BufferDescriptor {
-                        label: None,
+                        label: Some("lcc_pool"),
                         size,
                         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
                         mapped_at_creation: false,
@@ -1277,7 +1277,10 @@ impl Gpu {
             padded = p;
             &padded
         };
-        if !self.write_staged(dst.raw(), bytes) {
+        if self.write_staged(dst.raw(), bytes) {
+            crate::diag::staged(bytes.len());
+        } else {
+            crate::diag::wrote_buffer(bytes.len());
             self.queue.write_buffer(dst.raw(), 0, bytes);
         }
         dst

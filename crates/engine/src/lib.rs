@@ -45,6 +45,7 @@ pub(crate) mod decode_share;
 pub mod demo;
 pub mod denoise;
 pub mod desktop;
+pub mod diag;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod device_sync;
 pub mod devices;

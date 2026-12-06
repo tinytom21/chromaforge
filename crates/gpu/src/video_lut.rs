@@ -215,6 +215,7 @@ impl VideoLut {
             self.src = Some((b, need));
         }
         let Some((src, _)) = self.src.as_ref() else { return Err("no frame buffer".into()) };
+        crate::diag::wrote_buffer(bytes.len());
         queue.write_buffer(src, 0, bytes);
         let p: [u32; 4] = [w as u32, h as u32, LUT_SIZE as u32, 0];
         queue.write_buffer(&self.params, 0, bytemuck::cast_slice(&p));
