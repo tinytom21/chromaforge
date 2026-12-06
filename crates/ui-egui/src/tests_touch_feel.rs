@@ -122,3 +122,41 @@ fn the_grid_moves_with_the_finger_in_the_frame_the_finger_moves() {
     h.settle(SETTLE);
     assert_eq!(h.app.ui.module, ModuleId::Library);
 }
+
+/// A quick flick up the grid, as a phone sends it (egui-winit's events for Android's): the finger
+/// lands; two moves a frame, still inside the slop when the last of them comes; and the lift in
+/// that same frame, whose own touch is well past the slop (the finger was speeding up: Android
+/// sends the lift's sample at once, the moves a frame at a time). egui-winit releases the button
+/// where the pointer last moved to: only the lift's touch tells how far the finger went.
+#[test]
+fn a_quick_flick_of_the_grid_scrolls_and_glides_on_and_opens_nothing() {
+    let mut h = library();
+    let selected = h.app.session.selection.ids.clone();
+    let grid = rect(&h, "grid:scroll").expect("the grid");
+    let start = grid.center();
+    let top = h.app.grid_scroll.unwrap_or(0.0);
+    h.events.extend([touch(1, TouchPhase::Start, start), Event::PointerMoved(start), press(start, true)]);
+    h.step();
+    let moves = |h: &mut Headless, ds: &[f32]| {
+        for d in ds {
+            let p = start - vec2(0.0, *d);
+            h.events.extend([touch(1, TouchPhase::Move, p), Event::PointerMoved(p)]);
+        }
+    };
+    moves(&mut h, &[2.0, 4.0]);
+    h.step();
+    moves(&mut h, &[5.5, 7.0]);
+    let up = start - vec2(0.0, 26.0);
+    h.events.extend([touch(1, TouchPhase::End, up), press(start - vec2(0.0, 7.0), false), Event::PointerGone]);
+    h.step();
+    let lifted = h.app.grid_scroll.unwrap_or(0.0);
+    for _ in 0..30 {
+        h.step();
+    }
+    let glided = h.app.grid_scroll.unwrap_or(0.0);
+    h.settle(SETTLE);
+    assert_eq!(h.app.ui.module, ModuleId::Library, "a flick opens no photo");
+    assert_eq!(h.app.session.selection.ids, selected, "and picks none");
+    assert!(lifted > top, "the flick scrolled the grid ({top} → {lifted})");
+    assert!(glided > lifted + 10.0, "and it glides on after the lift ({lifted} → {glided})");
+}

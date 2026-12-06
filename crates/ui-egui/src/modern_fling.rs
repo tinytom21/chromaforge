@@ -59,6 +59,11 @@ impl Tracker {
         }
     }
 
+    /// The time of the finger's last touch.
+    pub fn last_time(&self) -> Option<f64> {
+        self.samples.last().map(|s| s.0)
+    }
+
     /// The finger's velocity at `time`, when it lifted (points a second): a least-squares quadratic
     /// through the touches of the last [`HORIZON`] (a line when there are too few for a curve),
     /// read at the last of them. Zero when the finger had rested for [`STILL`] before it lifted, or
