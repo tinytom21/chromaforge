@@ -14,7 +14,10 @@
 //!   its speed and then brakes); a new touch stops it.
 //! - it moves sideways outside those strips: the press goes through where it started, followed by
 //!   the movement (a slider's drag, a text selection).
-//! - it lifts without moving: the press and, on the next frame, the release (a tap).
+//! - it lifts without moving: the press and, on the next frame, the release (a tap). Where it
+//!   lifted counts as a move: a quick flick's last moves often come only with its lift (egui-winit
+//!   releases the button where the pointer last moved, and the lift's own touch is the one that
+//!   went furthest), and a lift past [`SLOP`] is a swipe that ends there, never a tap.
 //! - it stays put for [`LONG_PRESS`]: the press goes through (press and hold, then drag), except
 //!   on a grid of photos, where it waits [`LONG_PRESS_PHOTOS`] and is reported as a long press (it
 //!   starts a selection) and only a following move goes through, as a drag of the selection.
@@ -33,8 +36,10 @@ use egui::{Event, Modifiers, MouseWheelUnit, PointerButton, Pos2, RawInput, Touc
 
 use crate::modern_fling::{Glide, Tracker};
 
-/// How far a finger may move and still be a tap or a hold (points).
-pub const SLOP: f32 = 10.0;
+/// How far a finger may move and still be a tap or a hold (points): Android's touch slop
+/// (`ViewConfiguration.getScaledTouchSlop`, 8 dp; a point is a dp), so a swipe starts where it
+/// starts in every other app on the phone, and a flick of 8 to 10 points is not taken for a tap.
+pub const SLOP: f32 = 8.0;
 /// How long a still finger waits before it is a press and hold (s).
 pub const LONG_PRESS: f64 = 0.45;
 /// How long a still finger waits on a grid of photos before it is a long press, which selects (s):
@@ -65,6 +70,13 @@ pub struct Scroller {
     tracker: Tracker,
     /// The fingers on the screen now (touch events seen starting and not yet ended).
     touches: Vec<TouchId>,
+    /// The first finger down (the one egui-winit makes the pointer of) and where its last touch was,
+    /// its lift included: egui-winit releases the button where the pointer last moved to, not
+    /// where the finger lifted.
+    finger: Option<(TouchId, Pos2)>,
+    /// The time of the frame before this one: a finger is only taken to have rested before it
+    /// lifted when a frame went by without a move (see [`Self::release_velocity`]).
+    prev_time: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -122,6 +134,7 @@ impl Scroller {
     pub fn process(&mut self, raw: &mut RawInput, region: impl Fn(Pos2) -> Option<Region>, toggle: bool) -> Outcome {
         let now = raw.time.unwrap_or_else(|| self.time.map_or(0.0, |t| t + 1.0 / 60.0));
         let dt = self.time.map_or(0.0, |t| (now - t).clamp(0.0, f64::from(MAX_DT)) as f32);
+        self.prev_time = self.time;
         self.time = Some(now);
         let mut out: Vec<Event> = if self.later.is_empty() { Vec::new() } else { self.later.remove(0) };
         let mut outcome = Outcome::default();
@@ -153,7 +166,12 @@ impl Scroller {
                         }
                     }
                 }
-                Event::Touch { id, phase, .. } => {
+                Event::Touch { id, phase, pos, .. } => {
+                    match self.finger {
+                        Some((f, _)) if f == id && pos.x.is_finite() && pos.y.is_finite() => self.finger = Some((id, pos)),
+                        None if phase == TouchPhase::Start && self.touches.is_empty() => self.finger = Some((id, pos)),
+                        _ => {}
+                    }
                     match phase {
                         TouchPhase::Start => {
                             if !self.touches.contains(&id) {
@@ -170,26 +188,18 @@ impl Scroller {
                         }
                         TouchPhase::End | TouchPhase::Cancel => {
                             self.touches.retain(|t| *t != id);
+                            if self.touches.is_empty() && self.finger.is_some_and(|(f, _)| f != id) {
+                                self.finger = None;
+                            }
                         }
                         TouchPhase::Move => {}
                     }
                     out.push(e);
                 }
                 Event::PointerMoved(p) => match self.state.clone() {
-                    State::Pending { origin, region, modifiers, caught, .. } => {
-                        let d = p - origin;
+                    State::Pending { .. } => {
                         self.tracker.add(now, p);
-                        if d.length() >= SLOP {
-                            if caught || region != Region::Free || d.y.abs() > d.x.abs() {
-                                out.push(wheel(TouchPhase::Start, Vec2::ZERO));
-                                out.push(wheel(TouchPhase::Move, beyond_slop(d)));
-                                self.state = State::Scrolling { origin, last: p };
-                            } else {
-                                out.push(press(origin, true, modifiers));
-                                out.push(e);
-                                self.state = State::Through;
-                            }
-                        }
+                        self.leave_pending(p, &mut out);
                     }
                     State::Scrolling { origin, last } => {
                         let d = p - last;
@@ -209,37 +219,54 @@ impl Scroller {
                     State::Fling { .. } | State::Pinch => {}
                     State::Idle | State::Through => out.push(e),
                 },
-                Event::PointerButton { button: PointerButton::Primary, pressed: false, pos, modifiers } => match self.state.clone() {
-                    // a finger that caught a scroll and lifted: the scroll stopped, nothing was tapped
-                    State::Pending { caught: true, .. } => self.state = State::Idle,
-                    State::Pending { origin, region, modifiers: m, .. } => {
-                        let m = if toggle && region == Region::Photos { m | Modifiers::COMMAND } else { m };
-                        if m != modifiers {
-                            out.push(Event::ModifiersChanged(m));
+                Event::PointerButton { button: PointerButton::Primary, pressed: false, pos, modifiers } => {
+                    // where the finger lifted: its last touch (a sample of its path for the
+                    // velocity too, as Android's tracker takes the lift's), else where the button
+                    // was let go (egui-winit: where the pointer last moved, already counted)
+                    let lift = match self.finger.take() {
+                        Some((_, at)) => {
+                            if matches!(self.state, State::Pending { .. } | State::Scrolling { .. }) {
+                                self.tracker.add(now, at);
+                            }
+                            at
                         }
-                        out.push(press(origin, true, m));
-                        self.later.push(vec![press(origin, false, m)]);
-                        if m != modifiers {
-                            self.later.push(vec![Event::ModifiersChanged(modifiers)]);
-                        }
-                        self.state = State::Idle;
+                        None => pos,
+                    };
+                    if matches!(self.state, State::Pending { .. }) {
+                        // a lift past the slop is a swipe that ends here, not a tap
+                        self.leave_pending(lift, &mut out);
                     }
-                    State::Scrolling { origin, .. } => {
-                        if let Some(glide) = Glide::new(self.tracker.velocity(now)) {
-                            self.state = State::Fling { at: origin, glide, t: 0.0, done: Vec2::ZERO };
-                        } else {
-                            self.later.push(vec![wheel(TouchPhase::End, Vec2::ZERO)]);
+                    match self.state.clone() {
+                        // a finger that caught a scroll and lifted: the scroll stopped, nothing was tapped
+                        State::Pending { caught: true, .. } => self.state = State::Idle,
+                        State::Pending { origin, region, modifiers: m, .. } => {
+                            let m = if toggle && region == Region::Photos { m | Modifiers::COMMAND } else { m };
+                            if m != modifiers {
+                                out.push(Event::ModifiersChanged(m));
+                            }
+                            out.push(press(origin, true, m));
+                            self.later.push(vec![press(origin, false, m)]);
+                            if m != modifiers {
+                                self.later.push(vec![Event::ModifiersChanged(modifiers)]);
+                            }
+                            self.state = State::Idle;
+                        }
+                        State::Scrolling { origin, .. } => {
+                            if let Some(glide) = Glide::new(self.release_velocity(now)) {
+                                self.state = State::Fling { at: origin, glide, t: 0.0, done: Vec2::ZERO };
+                            } else {
+                                self.later.push(vec![wheel(TouchPhase::End, Vec2::ZERO)]);
+                                self.state = State::Idle;
+                            }
+                        }
+                        State::Held { .. } => self.state = State::Idle,
+                        State::Fling { .. } | State::Pinch => {}
+                        State::Idle | State::Through => {
+                            out.push(e);
                             self.state = State::Idle;
                         }
                     }
-                    State::Held { .. } => self.state = State::Idle,
-                    State::Fling { .. } | State::Pinch => {}
-                    State::Idle | State::Through => {
-                        out.push(e);
-                        self.state = State::Idle;
-                        let _ = pos;
-                    }
-                },
+                }
                 // the finger lifted: while scrolling or gliding the hover must stay put
                 Event::PointerGone
                     if matches!(
@@ -289,6 +316,41 @@ impl Scroller {
         raw.events = out;
         outcome.busy = self.busy();
         outcome
+    }
+
+    /// A finger still held back (`Pending`) is at `p`: past the [`SLOP`] it is a scroll (up or
+    /// down, any way on a strip or photos, or after it caught a scroll) or a press that goes to the
+    /// widgets where it started, followed by the move.
+    fn leave_pending(&mut self, p: Pos2, out: &mut Vec<Event>) {
+        let State::Pending { origin, region, modifiers, caught, .. } = self.state else { return };
+        let d = p - origin;
+        // (a position that is not a number never leaves the slop)
+        if d.length().partial_cmp(&SLOP).is_none_or(|o| o.is_lt()) {
+            return;
+        }
+        if caught || region != Region::Free || d.y.abs() > d.x.abs() {
+            out.push(wheel(TouchPhase::Start, Vec2::ZERO));
+            out.push(wheel(TouchPhase::Move, beyond_slop(d)));
+            self.state = State::Scrolling { origin, last: p };
+        } else {
+            out.push(press(origin, true, modifiers));
+            out.push(Event::PointerMoved(p));
+            self.state = State::Through;
+        }
+    }
+
+    /// The finger's velocity as it lifts in the frame at `now`. All of a frame's touches carry the
+    /// frame's time, so a lift in the frame after the last move, however long that frame took,
+    /// says nothing about the finger resting: it rested ([`Tracker`]'s still time) only when a
+    /// frame went by without a move. Read at the last move then, as the lift that followed it.
+    fn release_velocity(&self, now: f64) -> Vec2 {
+        let last = self.tracker.last_time();
+        match (last, self.prev_time) {
+            // a frame since the last move without one: the time since it counts
+            (Some(last), Some(prev)) if prev > last => self.tracker.velocity(now),
+            (Some(last), _) => self.tracker.velocity(last),
+            (None, _) => Vec2::ZERO,
+        }
     }
 
     /// Whether frames are due without new input (a held press timing, a glide, a delayed
@@ -365,7 +427,7 @@ mod tests {
             assert!(!pressed(&e));
             scrolled += wheel_y(&e);
         }
-        assert!((scrolled + 170.0).abs() < 1e-3, "the content follows the finger, less the slop ({scrolled})");
+        assert!((scrolled + 180.0 - SLOP).abs() < 1e-3, "the content follows the finger, less the slop ({scrolled})");
         let (e, o) = frame(&mut s, 7.0 / 60.0, vec![press(a, false, Modifiers::NONE)], Some(Region::Free));
         assert!(!e.iter().any(|e| matches!(e, Event::PointerButton { .. })), "no release either");
         assert!(o.busy && s.scrolling(), "a fast swipe glides on");
@@ -524,6 +586,71 @@ mod tests {
         assert!(!pressed(&e));
         let (e, _) = frame(&mut s, t + 0.01, vec![], Some(Region::Photos));
         assert!(!e.iter().any(|e| matches!(e, Event::PointerButton { .. })), "{e:?}");
+    }
+
+    /// A quick flick as egui-winit gives it: the moves of the last frame still inside the slop, and
+    /// the lift in that frame, its touch well past it (the release itself is where the pointer
+    /// last moved to). A swipe that glides on, not a tap.
+    #[test]
+    fn a_flick_whose_lift_is_past_the_slop_scrolls_and_glides_instead_of_tapping() {
+        let mut s = Scroller::default();
+        let a = Pos2::new(100.0, 600.0);
+        let at = |d: f32| a - Vec2::new(0.0, d);
+        frame(&mut s, 0.0, vec![touch(1, TouchPhase::Start, a), press(a, true, Modifiers::NONE)], Some(Region::Photos));
+        let (e, _) = frame(
+            &mut s,
+            1.0 / 120.0,
+            vec![
+                touch(1, TouchPhase::Move, at(3.0)),
+                Event::PointerMoved(at(3.0)),
+                touch(1, TouchPhase::Move, at(6.0)),
+                Event::PointerMoved(at(6.0)),
+            ],
+            Some(Region::Photos),
+        );
+        assert!(!pressed(&e) && wheel_y(&e) == 0.0, "inside the slop: nothing yet");
+        let (e, o) = frame(
+            &mut s,
+            2.0 / 120.0,
+            vec![touch(1, TouchPhase::End, at(30.0)), press(at(6.0), false, Modifiers::NONE), Event::PointerGone],
+            Some(Region::Photos),
+        );
+        assert!(!pressed(&e), "no tap: {e:?}");
+        let first = e.iter().find_map(|e| if let Event::MouseWheel { phase: TouchPhase::Move, delta, .. } = e { Some(delta.y) } else { None });
+        assert_eq!(first, Some(-(30.0 - SLOP)), "it scrolls as far as the lift went, less the slop: {e:?}");
+        assert!(o.busy && s.scrolling(), "and glides on");
+        let (e, _) = frame(&mut s, 3.0 / 120.0, vec![], Some(Region::Photos));
+        assert!(!e.iter().any(|e| matches!(e, Event::PointerButton { .. })), "no release comes later either: {e:?}");
+        assert!(wheel_y(&e) < 0.0, "the glide goes the flick's way");
+        // a tap whose lift stays inside the slop still taps
+        let mut s = Scroller::default();
+        frame(&mut s, 0.0, vec![touch(2, TouchPhase::Start, a), press(a, true, Modifiers::NONE)], Some(Region::Photos));
+        let (e, _) = frame(
+            &mut s,
+            0.05,
+            vec![touch(2, TouchPhase::End, at(SLOP - 1.0)), press(a, false, Modifiers::NONE), Event::PointerGone],
+            Some(Region::Photos),
+        );
+        assert!(pressed(&e), "a tap");
+    }
+
+    /// Frames that each take longer than the time a finger must rest to stop a glide (a busy
+    /// phone): a lift in the frame after the last move still glides; one after a frame with no
+    /// move is a finger that rested.
+    #[test]
+    fn slow_frames_do_not_stop_a_flick_from_gliding() {
+        let dt = 0.05;
+        let (s, _) = swipe_up(2400.0, 6, dt);
+        assert!(s.scrolling(), "lifted in the frame after the last move: it glides");
+        let mut s = Scroller::default();
+        let a = Pos2::new(100.0, 900.0);
+        frame(&mut s, 0.0, vec![press(a, true, Modifiers::NONE)], Some(Region::Photos));
+        for i in 1..=6 {
+            frame(&mut s, f64::from(i) * dt, vec![Event::PointerMoved(a - Vec2::new(0.0, 100.0 * i as f32))], Some(Region::Photos));
+        }
+        frame(&mut s, 7.0 * dt, vec![], Some(Region::Photos));
+        frame(&mut s, 8.0 * dt, vec![press(a, false, Modifiers::NONE)], Some(Region::Photos));
+        assert!(!s.scrolling(), "a frame went by without a move: it rested, no glide");
     }
 
     #[test]
