@@ -259,13 +259,15 @@ fn build_jobs(
 pub struct Buf {
     buf: Option<Tracked>,
     pub len: usize,
+    /// The pipeline stage it was taken for ([`stage`]; `""`: not counted in [`stage_use`], a placeholder).
+    stage: &'static str,
 }
 
 impl Buf {
     /// A buffer of `len` words on no device (tests of what holds buffers, without a GPU).
     #[cfg(test)]
     pub(crate) fn detached(len: usize) -> Buf {
-        Buf { buf: None, len }
+        Buf { buf: None, len, stage: "" }
     }
 
     /// The generation of the device the buffer was made on ([`Gpu::generation`]).
@@ -284,6 +286,9 @@ impl Buf {
 impl Drop for Buf {
     fn drop(&mut self) {
         let Some(b) = self.buf.take() else { return };
+        if !self.stage.is_empty() {
+            book(self.stage, b.0.size(), false);
+        }
         // Outside a render this thread has no commands recorded (only renders record), so the
         // buffer is reusable at once; without this, buffers dropped on threads that rarely
         // submit (the UI thread clearing a view's stages) would wait indefinitely.
@@ -718,6 +723,91 @@ static PEAK: AtomicU64 = AtomicU64::new(0);
 /// Measure [`GpuMemory::peak`] again from what exists now.
 pub(crate) fn reset_peak() {
     PEAK.store(ALLOCATED.load(Ordering::Relaxed), Ordering::Relaxed);
+    let mut b = STAGE_BOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    b.peak = b.total;
+    b.at_peak = b.now.iter().filter(|e| e.2 > 0).copied().collect();
+}
+
+thread_local! {
+    /// The pipeline stage this thread's buffers are taken for ([`stage`]).
+    static STAGE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("other") };
+}
+
+/// The stage this thread takes buffers for now.
+fn current_stage() -> &'static str {
+    STAGE.try_with(std::cell::Cell::get).unwrap_or("other")
+}
+
+/// Names the pipeline stage the buffers this thread takes are for, until the guard drops (the name
+/// before it returns then): diagnostics only, see [`stage_use`].
+pub(crate) fn stage(name: &'static str) -> StageLabel {
+    StageLabel(STAGE.try_with(|s| s.replace(name)).unwrap_or("other"))
+}
+
+/// See [`stage`].
+pub(crate) struct StageLabel(&'static str);
+
+impl Drop for StageLabel {
+    fn drop(&mut self) {
+        let _ = STAGE.try_with(|s| s.set(self.0));
+    }
+}
+
+/// The renderer's buffers in use (taken and not yet dropped) by the stage they were taken for: now,
+/// and at the most there were in use at once since [`reset_peak`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StageUse {
+    /// (stage, bytes, buffers), the largest first.
+    pub now: Vec<(&'static str, u64, usize)>,
+    /// Bytes in use at the peak.
+    pub peak: u64,
+    /// (stage, bytes, buffers) at the peak, the largest first.
+    pub at_peak: Vec<(&'static str, u64, usize)>,
+}
+
+struct StageBook {
+    now: Vec<(&'static str, u64, usize)>,
+    total: u64,
+    peak: u64,
+    at_peak: Vec<(&'static str, u64, usize)>,
+}
+
+static STAGE_BOOK: std::sync::Mutex<StageBook> = std::sync::Mutex::new(StageBook { now: Vec::new(), total: 0, peak: 0, at_peak: Vec::new() });
+
+/// A buffer of `size` bytes taken for (`taken`) or given back by `stage`.
+fn book(stage: &'static str, size: u64, taken: bool) {
+    let mut b = STAGE_BOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let at = match b.now.iter().position(|e| e.0 == stage) {
+        Some(i) => i,
+        None => {
+            b.now.push((stage, 0, 0));
+            b.now.len() - 1
+        }
+    };
+    if taken {
+        b.now[at].1 += size;
+        b.now[at].2 += 1;
+        b.total += size;
+        if b.total > b.peak {
+            b.peak = b.total;
+            b.at_peak = b.now.iter().filter(|e| e.2 > 0).copied().collect();
+        }
+    } else {
+        b.now[at].1 = b.now[at].1.saturating_sub(size);
+        b.now[at].2 = b.now[at].2.saturating_sub(1);
+        b.total = b.total.saturating_sub(size);
+    }
+}
+
+/// See [`StageUse`].
+pub(crate) fn stage_use() -> StageUse {
+    let b = STAGE_BOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let sorted = |v: &[(&'static str, u64, usize)]| {
+        let mut v: Vec<_> = v.iter().filter(|e| e.2 > 0).copied().collect();
+        v.sort_by_key(|e| std::cmp::Reverse(e.1));
+        v
+    };
+    StageUse { now: sorted(&b.now), peak: b.peak, at_peak: sorted(&b.at_peak) }
 }
 
 /// Bytes waiting in per-thread retired lists.
@@ -1108,11 +1198,11 @@ impl Gpu {
         let size = (len.max(1) * 4) as u64;
         if size > self.limit() {
             self.over_limit(size);
-            return Buf { buf: Some(Tracked::new(self.placeholder(), self.generation)), len };
+            return Buf { buf: Some(Tracked::new(self.placeholder(), self.generation)), len, stage: "" };
         }
         if simulated_oom() {
             fail(FailKind::OutOfMemory, "out of device memory (simulated)".into());
-            return Buf { buf: Some(Tracked::new(self.placeholder(), self.generation)), len };
+            return Buf { buf: Some(Tracked::new(self.placeholder(), self.generation)), len, stage: "" };
         }
         let recycled = {
             let mut f = self.free.lock().unwrap_or_else(|e| e.into_inner());
@@ -1133,18 +1223,26 @@ impl Gpu {
         let buf = match recycled {
             Some(b) => b,
             None => {
+                // (named after the stage that made it, for the allocator's report: `lcc_pool:<stage>`; a recycled
+                // buffer keeps the name it was made with, [`stage_use`] counts it under the stage using it)
+                let label = format!("lcc_pool:{}", current_stage());
                 let created = self.checked(size, || {
                     self.device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("lcc_pool"),
+                        label: Some(&label),
                         size,
                         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
                         mapped_at_creation: false,
                     })
                 });
-                Tracked::new(created.unwrap_or_else(|| self.placeholder()), self.generation)
+                match created {
+                    Some(b) => Tracked::new(b, self.generation),
+                    None => return Buf { buf: Some(Tracked::new(self.placeholder(), self.generation)), len, stage: "" },
+                }
             }
         };
-        Buf { buf: Some(buf), len }
+        let stage = current_stage();
+        book(stage, buf.0.size(), true);
+        Buf { buf: Some(buf), len, stage }
     }
 
     /// Submit command buffers, then make the buffers this thread dropped before reusable.
@@ -1251,14 +1349,14 @@ impl Gpu {
         // bytes would only queue a copy for a submission nobody needs, so the caller gets the
         // placeholder with the requested length instead.
         if failed() {
-            return Buf { buf: Some(Tracked::new(self.placeholder(), self.generation)), len };
+            return Buf { buf: Some(Tracked::new(self.placeholder(), self.generation)), len, stage: "" };
         }
         if bytes.is_empty() {
             return self.buffer(1);
         }
         if bytes.len() as u64 > self.limit() {
             self.over_limit(bytes.len() as u64);
-            return Buf { buf: Some(Tracked::new(self.placeholder(), self.generation)), len };
+            return Buf { buf: Some(Tracked::new(self.placeholder(), self.generation)), len, stage: "" };
         }
         // a recycled buffer when there is one (out of memory: the placeholder, failure recorded)
         let size = (bytes.len() as u64).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);

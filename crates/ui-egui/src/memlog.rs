@@ -137,6 +137,10 @@ fn gpu_lines() -> Vec<String> {
         o.push(']');
         lines.push(o);
     }
+    // the pool's buffers in use by pipeline stage, now and at the most since the start
+    let u = lcc_engine::gpu::diag::stage_use();
+    let list = |v: &[(&str, u64, usize)]| v.iter().map(|(k, b, n)| format!("{k}={}MB/{n}", mbf(*b))).collect::<Vec<_>>().join(" ");
+    lines.push(format!("pool[now: {}] pool-peak[{}MB: {}]", list(&u.now), mbf(u.peak), list(&u.at_peak)));
     lines
 }
 

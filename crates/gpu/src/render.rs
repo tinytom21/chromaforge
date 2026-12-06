@@ -856,11 +856,16 @@ pub fn render(
     lap("plan", &mut t, &mut cx);
 
     // 1. geometry (on the CPU when the source exceeds the device's buffer limit)
+    // (each stage's buffers are counted under its name: `crate::diag::stage_use`)
+    let label = crate::ctx::stage("sample");
     let sampled = match &cached {
         Some(e) => e.sampled.clone(),
         // (a WarpRectilinear2 chain also goes to the CPU: its degree-14 polynomial needs f64)
         None if gpu.fits(src.data.len() * 3) && !plan.frame.warp.as_ref().is_some_and(|w| w.needs_f64()) => {
-            let upload = || gpu.upload(rgb_words(src));
+            let upload = || {
+                let _source = crate::ctx::stage("source");
+                gpu.upload(rgb_words(src))
+            };
             // (a source too big for a view's stages to keep is the one shared copy: a window is
             // cut from the photo's own pixels, and what its stages keep is its own sampled pixels)
             let src_buf = match stages {
@@ -880,6 +885,8 @@ pub fn render(
         }
     };
     lap("sample", &mut t, &mut cx);
+    drop(label);
+    let label = crate::ctx::stage("wb/nr");
 
     // 2. white balance, defringe, spots, noise reduction
     let mut colour_noise = cached.as_ref().and_then(|e| e.colour_noise).filter(|(k, _)| *k == plan.noise_key);
@@ -894,6 +901,8 @@ pub fn render(
         }
     };
     lap("wb/nr", &mut t, &mut cx);
+    drop(label);
+    let label = crate::ctx::stage("planes");
 
     // 3. spatial planes
     let mut planes = match cached.map(|e| e.planes) {
@@ -906,6 +915,8 @@ pub fn render(
         prep.air = a;
     }
     lap("planes", &mut t, &mut cx);
+    drop(label);
+    let label = crate::ctx::stage("masks");
 
     // 4. masks (kept with the planes)
     // (the one list of masks this render applies: its planes, terms, curves, Point Color / mixer / tone lists
@@ -913,6 +924,8 @@ pub fn render(
     let kept = kept_masks(plan);
     let (masks, terms, curves) = masks(&mut cx, src, &lin, &prep, plan, &kept, &mut host, &mut planes);
     lap("masks", &mut t, &mut cx);
+    drop(label);
+    let _label = crate::ctx::stage("finish");
     if let Some(c) = stages {
         c.put(Entry { src: src.clone(), geo: plan.geo, sampled, lin: Some((plan.lin_key, lin.clone())), colour_noise, draft_col, planes });
     }
@@ -1096,6 +1109,7 @@ pub fn render(
     // readback for all three.)
     let (out, w, h, n, full_size) = match fitted {
         Some((dw, dh)) => {
+            let _fit = crate::ctx::stage("fit");
             let dn = dw * dh;
             let rgb = cx.gpu.buffer(3 * n);
             cx.run("unpack_rgb8", &[n as u32], &[Some(&out), Some(&rgb)], groups1(n));
@@ -1598,6 +1612,7 @@ fn denoise_lum_of(cx: &mut Cx<'_>, img: &Buf, plan: &Plan<'_>) -> Option<Buf> {
     let (w, h) = (plan.w, plan.h);
     let n = w * h;
     let nr = local::nr_params(&plan.settings, plan.detail_scale).0?;
+    let _label = crate::ctx::stage("luminance nr");
     let l = cx.gpu.buffer(n);
     map(cx, "log_lum_k", n, &[], [Some(img), None, None], &l);
     let f = guided(cx, &l, w, h, nr.sigma, nr.eps);
@@ -1615,6 +1630,7 @@ fn denoise_colour(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>, colour_noise: Opti
     if col.is_some() && local::joint_colour_nr(&plan.settings) {
         let Some(p) = local::nrc_params(&plan.settings, plan.detail_scale) else { return img };
         let (detail, amount) = local::nrc_sliders(&plan.settings);
+        let _label = crate::ctx::stage("colour nr");
         if let Some(out) = color_nr_joint(cx, &img, w, h, &p, detail, amount, colour_noise, None) {
             return out;
         }
@@ -1627,6 +1643,7 @@ fn denoise_colour(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>, colour_noise: Opti
         return cx.gpu.upload(rgb_words(&host));
     }
     if let Some(nr) = col {
+        let _label = crate::ctx::stage("colour nr");
         // luminance-weighted chromaticity: blur max(rgb, 0), take rgb / Y of the blur, and pull
         // speckle outliers against the 3 × 3 median chromaticity all the way in
         // (`local::colour_nr`, `local::SPECKLE_LO` / `SPECKLE_HI`)

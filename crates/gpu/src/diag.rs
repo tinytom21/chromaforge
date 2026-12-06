@@ -8,7 +8,7 @@
 //!   label of the allocation's owner ([`snapshot`]).
 //!
 //! Labels: egui-wgpu names its textures `egui_texid_*` / `egui_user_image_*` and its buffers `egui_*_buffer`; the
-//! renderer's buffer pool `lcc_pool`, its staging `upload`, readbacks `readback`, a view's texture `view`; `""` is an
+//! renderer's buffer pool `lcc_pool:<stage>` (the pipeline stage that made the buffer, see [`stage_use`]), its staging `upload`, readbacks `readback`, a view's texture `view`; `""` is an
 //! allocation nobody named.
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -41,6 +41,18 @@ pub fn take_traffic() -> [u64; 4] {
         STAGED_CALLS.swap(0, Ordering::Relaxed),
     ]
 }
+
+/// The renderer's pool buffers in use by the pipeline stage they were taken for (`sample`, `wb/nr`, `colour nr`,
+/// `planes`, `masks`, `finish`, `fit`, the uploaded `source`; `other` outside a photo render), now and at the peak
+/// since [`crate::reset_memory_peak`]. In the allocator's report ([`snapshot`]) a pool buffer is named
+/// `lcc_pool:<stage>` after the stage that made it (a recycled one keeps that name).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn stage_use() -> crate::ctx::StageUse {
+    crate::ctx::stage_use()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use crate::ctx::StageUse;
 
 #[cfg(not(target_arch = "wasm32"))]
 static DEVICES: Mutex<Vec<(&'static str, wgpu::Device)>> = Mutex::new(Vec::new());
@@ -105,7 +117,7 @@ pub fn snapshot(detail: bool, top: usize) -> Vec<DeviceSnapshot> {
         if seen.contains(&device) {
             continue;
         }
-        // the renderer adopted the window's device: one device, both kinds of allocation (`egui_*` and `lcc_pool`)
+        // the renderer adopted the window's device: one device, both kinds of allocation (`egui_*` and `lcc_pool:*`)
         let name = if renderer.as_ref() == Some(&device) && name != "renderer" { "window+renderer" } else { name };
         let c = device.get_internal_counters().hal;
         let mut s = DeviceSnapshot {
