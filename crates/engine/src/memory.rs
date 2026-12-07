@@ -168,6 +168,8 @@ fn apply(b: usize) {
     // (a 45 MP photo's 1:1 renders need more pooled than that: freeing their buffers stalled the
     // window on NVIDIA's Vulkan driver)
     lcc_gpu::set_pool_vram_share(GPU_POOL_VRAM_SHARE);
+    // (but a phone's "card memory" is its RAM: its pool keeps the limit alone)
+    lcc_gpu::set_unified_memory(COMPACT);
 }
 
 /// On a phone a view keeps its source uploaded on the GPU only when it renders at least half the source's pixels

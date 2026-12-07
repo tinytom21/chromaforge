@@ -32,7 +32,6 @@ use lcc_develop::DevelopSettings;
 use lcc_pipeline::{RenderRequest, Rendered, SourceInfo, StageCache};
 use lcc_raster::Rgb32f;
 
-pub mod diag;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod ai;
 #[cfg(not(target_arch = "wasm32"))]
@@ -51,6 +50,7 @@ pub mod clip;
 mod ctx;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod demosaic;
+pub mod diag;
 #[cfg(not(target_arch = "wasm32"))]
 mod exit;
 #[cfg(not(target_arch = "wasm32"))]
@@ -1494,6 +1494,17 @@ pub fn set_nr_band_cap(bytes: Option<usize>) {
     render::NR_BAND_CAP.store(bytes.unwrap_or(0), Ordering::Relaxed);
     #[cfg(target_arch = "wasm32")]
     let _ = bytes;
+}
+
+/// Whether the GPU's memory is the system's RAM (a phone's): its pool then keeps at most the limit
+/// [`set_pool_limit`] sets, never a share of what the driver reports as the card's own memory
+/// ([`set_pool_vram_share`]), which on a phone is about the whole RAM. Off by default: a computer's
+/// pool, an integrated GPU's included, may hold that share.
+pub fn set_unified_memory(on: bool) {
+    #[cfg(not(target_arch = "wasm32"))]
+    ctx::UNIFIED_MEMORY.store(on, Ordering::Relaxed);
+    #[cfg(target_arch = "wasm32")]
+    let _ = on;
 }
 
 /// Keep at most `bytes` of recycled buffers in the free pool from now on (trimming it now), or
