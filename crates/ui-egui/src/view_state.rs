@@ -59,7 +59,7 @@ impl ViewState {
 /// Once per frame: when the active photo changed and zoom positions are unlocked, store the one
 /// left and restore the one arrived at.
 pub fn track(app: &mut LccApp) {
-    track_with(app, crate::modern::phone(app));
+    track_with(app, crate::region::screen_sized());
 }
 
 /// [`track`], for a phone (`phone`) or not. A phone has no zoom memory: each time the viewer is entered (a photo

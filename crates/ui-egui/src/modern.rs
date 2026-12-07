@@ -104,9 +104,6 @@ pub struct ModernUi {
     /// A long press on photos this frame, where.
     #[serde(skip)]
     long_press: Option<Pos2>,
-    /// This is the phone build (Android; tests of the phone set it): see [`phone`].
-    #[serde(skip)]
-    pub(crate) phone: bool,
 }
 
 /// How Develop's histogram shows in the Modern layout (`modern.histogram {mode}`).
@@ -210,7 +207,6 @@ impl Default for ModernUi {
             #[cfg(test)]
             mouse_in_tests: false,
             long_press: None,
-            phone: cfg!(target_os = "android"),
         }
     }
 }
@@ -276,11 +272,12 @@ pub(crate) fn on(app: &LccApp) -> bool {
     app.ui.modern.enabled
 }
 
-/// The phone build's Modern layout ([`ModernUi::phone`]). What was made for the phone's screen (its
-/// grid's smallest thumbnails, its fast-scroll handle and date label, its viewer opening at Fit) asks
-/// this: a computer's Modern layout keeps the desktop's.
-pub(crate) fn phone(app: &LccApp) -> bool {
-    app.ui.modern.phone
+/// The phone build's Modern layout (Android; tests of the phone turn it on with
+/// `region::set_screen_sized`, as they do for its viewer). What was made for the phone's screen (its
+/// grid's smallest thumbnails, its fast-scroll handle and date label) asks this: a computer's Modern
+/// layout keeps the desktop's.
+pub(crate) fn phone() -> bool {
+    crate::region::screen_sized()
 }
 
 // ------------------------------------------------------------------------ input: Back, insets, scrolling
