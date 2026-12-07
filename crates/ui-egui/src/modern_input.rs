@@ -77,6 +77,9 @@ pub struct Scroller {
     /// The time of the frame before this one: a finger is only taken to have rested before it
     /// lifted when a frame went by without a move (see [`Self::release_velocity`]).
     prev_time: Option<f64>,
+    /// This frame's scroll is a finger's: a swipe or its glide moved the content, and no mouse
+    /// wheel or trackpad scrolled in the same frame ([`Self::finger_scroll`]).
+    finger_scroll: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -138,6 +141,8 @@ impl Scroller {
         self.time = Some(now);
         let mut out: Vec<Event> = if self.later.is_empty() { Vec::new() } else { self.later.remove(0) };
         let mut outcome = Outcome::default();
+        // a mouse wheel's or a trackpad's scroll, passed through as it came
+        let mut device_scroll = false;
         for e in std::mem::take(&mut raw.events) {
             // a position that is not a number is egui's to refuse, not something to scroll by
             if let Event::PointerMoved(p) | Event::PointerButton { pos: p, .. } = &e
@@ -286,7 +291,10 @@ impl Scroller {
                         last.push(Event::PointerGone);
                     }
                 }
-                other => out.push(other),
+                other => {
+                    device_scroll |= matches!(other, Event::MouseWheel { .. });
+                    out.push(other);
+                }
             }
         }
         // the last finger of a pinch lifted (its release came in this frame's events, held back)
@@ -319,6 +327,7 @@ impl Scroller {
             }
             _ => {}
         }
+        self.finger_scroll = !device_scroll && out.iter().any(|e| matches!(e, Event::MouseWheel { delta, .. } if *delta != Vec2::ZERO));
         raw.events = out;
         outcome.busy = self.busy();
         outcome
@@ -384,16 +393,23 @@ impl Scroller {
     fn scrolling(&self) -> bool {
         matches!(self.state, State::Scrolling { .. } | State::Fling { .. })
     }
+
+    /// The last frame's scroll was a finger's (a swipe, or the glide after one), made by this
+    /// scroller: [`scroll_ahead`] may take it. A mouse wheel's or a trackpad's never is.
+    pub(crate) fn finger_scroll(&self) -> bool {
+        self.finger_scroll
+    }
 }
 
-/// A finger's scroll, applied before the content is laid out.
+/// A finger's scroll, applied before the content is laid out (only for a finger's:
+/// [`Scroller::finger_scroll`]; a mouse wheel or trackpad is left to egui's scroll area, as on Classic).
 ///
 /// egui's scroll area takes the frame's scroll delta *after* its content is built, so the rows it
 /// draws are where the previous frame left them and the finger's move shows a frame later (8 ms
 /// at 120 Hz, on top of the frame the display holds). This takes the delta out of egui's input and
 /// returns the offset to start the area from this frame (`area`: the scroll area's id, `rect`: where
 /// it is, `content`: its content's height). `None`: no scroll over `rect` this frame (the delta is
-/// left to egui, e.g. a mouse wheel's, which the area takes as before).
+/// left to egui, which the area takes as before).
 pub fn scroll_ahead(ctx: &egui::Context, layer: egui::LayerId, area: egui::Id, rect: egui::Rect, content: f32) -> Option<f32> {
     // only when the area is what the finger is on: not under a page, window or menu laid over it (Settings over the
     // grid), whose own scroll this would take
@@ -437,6 +453,28 @@ mod tests {
         assert_eq!(ahead_offset(10.0, 30.0, 1000.0, 400.0), 0.0, "not above the top");
         assert_eq!(ahead_offset(590.0, -30.0, 1000.0, 400.0), 600.0, "not below the end");
         assert_eq!(ahead_offset(5.0, -30.0, 100.0, 400.0), 0.0, "content shorter than the view");
+    }
+
+    /// Only the scroller's own scrolls (a finger's swipe, its glide) are a finger's: a mouse wheel's or a
+    /// trackpad's passes through and is not, nor is a mouse's drag (its press goes straight through).
+    #[test]
+    fn only_a_fingers_scroll_is_taken_ahead() {
+        let mut s = Scroller::default();
+        let a = Pos2::new(100.0, 400.0);
+        let pad = |dy: f32| wheel(TouchPhase::Move, Vec2::new(0.0, dy));
+        let (e, _) = frame(&mut s, 0.0, vec![Event::PointerMoved(a), pad(-6.0)], None);
+        assert!(wheel_y(&e) == -6.0 && !s.finger_scroll(), "a trackpad's scroll passes through, no finger's");
+        // a mouse's drag: its press goes to the widgets (`region` None), nothing scrolls
+        frame(&mut s, 1.0 / 60.0, vec![press(a, true, Modifiers::NONE)], None);
+        let (e, _) = frame(&mut s, 2.0 / 60.0, vec![Event::PointerMoved(a - Vec2::new(0.0, 60.0))], None);
+        assert!(wheel_y(&e) == 0.0 && !s.finger_scroll(), "a mouse's drag");
+        frame(&mut s, 3.0 / 60.0, vec![press(a, false, Modifiers::NONE)], None);
+        // a finger's swipe is
+        frame(&mut s, 4.0 / 60.0, vec![press(a, true, Modifiers::NONE)], Some(Region::Free));
+        let (e, _) = frame(&mut s, 5.0 / 60.0, vec![Event::PointerMoved(a - Vec2::new(0.0, 60.0))], Some(Region::Free));
+        assert!(wheel_y(&e) < 0.0 && s.finger_scroll(), "a finger's swipe");
+        let (_, _) = frame(&mut s, 6.0 / 60.0, vec![], Some(Region::Free));
+        assert!(!s.finger_scroll(), "a frame without a move scrolls nothing");
     }
 
     #[test]

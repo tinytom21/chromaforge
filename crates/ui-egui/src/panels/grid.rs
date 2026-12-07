@@ -759,11 +759,12 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
     // The area's id as egui makes it from its `id_salt` (an `IdSalt` of the name, not the name: an id
     // made from the bare name found no state, and every move was drawn a frame late)
     let grid_area_id = ui.make_persistent_id(egui::IdSalt::new("grid-scroll"));
+    // (a finger's only: a mouse wheel or a trackpad scrolls the area as on Classic)
+    let finger_scroll = modern && app.ui.modern.finger_scroll();
     if scroll_to.is_none()
-        && let Some(y) = handle_to
-            .or(pinch_to)
-            .or_else(|| last.as_ref().and_then(|a| a.reflow_offset(lay_id, &ids, &lay)))
-            .or_else(|| modern.then(|| crate::modern_input::scroll_ahead(ui.ctx(), ui.layer_id(), grid_area_id, scroll_rect, total_h)).flatten())
+        && let Some(y) = handle_to.or(pinch_to).or_else(|| last.as_ref().and_then(|a| a.reflow_offset(lay_id, &ids, &lay))).or_else(|| {
+            finger_scroll.then(|| crate::modern_input::scroll_ahead(ui.ctx(), ui.layer_id(), grid_area_id, scroll_rect, total_h)).flatten()
+        })
     {
         area_ui = area_ui.vertical_scroll_offset(y);
     }
