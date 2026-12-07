@@ -199,9 +199,7 @@ pub(crate) fn update(app: &mut LccApp, ui: &egui::Ui, canvas: Rect) {
         s.phase = Phase::Idle;
         // a press on the photo itself, not on a card or button floating over it
         let on_photo = press_at.is_some_and(|p| canvas.contains(p) && ctx.layer_id_at(p).is_none_or(|l| l == ui.layer_id()));
-        // (a finger's only: a mouse's drag on the photo does what it does on Classic)
-        if on_photo && !app.ui.modern.mouse() && !pinch && allowed(busy(app, canvas, false)) && app.ui.modern.menu.is_none() && !ctx.any_popup_open()
-        {
+        if on_photo && !pinch && allowed(busy(app, canvas, false)) && app.ui.modern.menu.is_none() && !ctx.any_popup_open() {
             let (has_previous, has_next) = neighbours(app);
             s = Swipe { phase: Phase::Tracking, origin: press_at.unwrap_or_default(), width: canvas.width(), has_previous, has_next, ..s };
             s.samples.clear();
