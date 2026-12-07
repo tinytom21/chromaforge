@@ -4631,6 +4631,7 @@ mod extended_linear_tests {
                 max_edge: 100,
                 loader: None,
                 fallback: None,
+                fallback_fit: false,
                 denoise: None,
                 options: Default::default(),
                 reduced: None,

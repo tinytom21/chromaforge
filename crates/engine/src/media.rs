@@ -467,6 +467,8 @@ pub enum SourceRef {
         /// The photo's smart preview, used when the original can't be read (offline drive). The
         /// UI thread never checks whether the original is there; the render worker finds out.
         fallback: Option<std::path::PathBuf>,
+        /// The `fallback` is decoded at `max_edge` (a phone's grid thumbnail: [`MediaCache::phone_thumbs`]), not whole.
+        fallback_fit: bool,
         /// The photo has a cached denoised picture: load it with the plain one (see [`PairLoader`]).
         denoise: Option<(DenoiseSpec, PairLoader)>,
         /// The photo's settings the decode depends on.
@@ -474,11 +476,12 @@ pub enum SourceRef {
         /// A thumbnail's loader, used instead of `loader` (see [`ReducedLoader`]); `None` for every other job.
         reduced: Option<ReducedLoader>,
     },
-    /// A smart preview standing in for a missing original, decoded at most `max_edge` long (the level's: a
-    /// grid thumbnail's 512 px, never the proxy's whole 2560 px, [`crate::smart::load_fit`]).
+    /// A smart preview standing in for a missing original, decoded whole, or on a phone at most `max_edge` long
+    /// (the level's: a grid thumbnail's 512 px, never the proxy's whole 2560 px, [`crate::smart::load_fit`];
+    /// [`MediaCache::phone_thumbs`]).
     Smart {
         path: std::path::PathBuf,
-        max_edge: usize,
+        max_edge: Option<usize>,
     },
     /// A video clip: its poster frame at `time` (`None`: [`lcc_video::default_poster_time`]),
     /// at most `max_edge` long (M14.3). A clip that can't be decoded gives [`video_placeholder`].
@@ -532,10 +535,11 @@ impl SourceRef {
                 return Ok(DecodedSource { image: Arc::new(image), denoised: None, info, ..(**from).clone() });
             }
             SourceRef::Demo { scene, max_edge } => crate::demo::scene_pixels(scene, *max_edge)?,
-            SourceRef::File { path, max_edge, loader, fallback, denoise, options, reduced } => {
+            SourceRef::File { path, max_edge, loader, fallback, fallback_fit, denoise, options, reduced } => {
                 // (a job that comes while another decodes the same pixels waits for that decode)
-                let decode = || Self::decode_file(path, *max_edge, loader.as_ref(), fallback.as_deref(), denoise.as_ref(), options, reduced.as_ref());
-                return match share_key(path, content, *max_edge, loader.as_ref(), fallback.as_deref(), denoise.as_ref(), options, reduced.as_ref()) {
+                let fallback = fallback.as_deref().map(|sp| (sp, *fallback_fit));
+                let decode = || Self::decode_file(path, *max_edge, loader.as_ref(), fallback, denoise.as_ref(), options, reduced.as_ref());
+                return match share_key(path, content, *max_edge, loader.as_ref(), fallback, denoise.as_ref(), options, reduced.as_ref()) {
                     Some(key) => {
                         let mut anchors: crate::decode_share::Anchors = Vec::new();
                         if let Some(l) = loader {
@@ -554,19 +558,19 @@ impl SourceRef {
             }
             SourceRef::Video { path, time, max_edge } => Arc::new(video_poster(path, *time, *max_edge)?),
             #[cfg(not(target_arch = "wasm32"))]
-            SourceRef::Smart { path, max_edge } => return crate::smart::load_fit(path, Some(*max_edge)),
+            SourceRef::Smart { path, max_edge } => return crate::smart::load_fit(path, *max_edge),
             #[cfg(target_arch = "wasm32")]
             SourceRef::Smart { .. } => return Err("smart previews are not available here".into()),
         };
         Ok(DecodedSource::new(image, None))
     }
 
-    /// Decode a [`SourceRef::File`] (its fields).
+    /// Decode a [`SourceRef::File`] (its fields; `fallback` with its `fallback_fit`).
     fn decode_file(
         path: &str,
         max_edge: usize,
         loader: Option<&FileLoader>,
-        fallback: Option<&std::path::Path>,
+        fallback: Option<(&std::path::Path, bool)>,
         denoise: Option<&(DenoiseSpec, PairLoader)>,
         options: &LoadOptions,
         reduced: Option<&ReducedLoader>,
@@ -615,7 +619,7 @@ impl SourceRef {
         // An offline original renders from its smart preview (no decoder facts: header ones).
         match (r, fallback) {
             #[cfg(not(target_arch = "wasm32"))]
-            (Err(e), Some(sp)) if denoise.is_none_or(|(spec, _)| spec.make.is_none()) => {
+            (Err(e), Some((sp, fit))) if denoise.is_none_or(|(spec, _)| spec.make.is_none()) => {
                 let sp = crate::smart::resolve(sp);
                 // no smart preview: a thumbnail device sync brought, beside it, stands in the same way
                 let sp = if crate::smart::is_valid(&sp) {
@@ -626,8 +630,8 @@ impl SourceRef {
                         None => return Err(e),
                     }
                 };
-                // (at the size the original was to be decoded at: a grid thumbnail's, not the proxy's own)
-                crate::smart::load_fit(&sp, Some(max_edge)).map_err(|e2| format!("{e}; smart preview: {e2}"))
+                // (on a phone at the size the original was to be decoded at: a grid thumbnail's, not the proxy's own)
+                crate::smart::load_fit(&sp, fit.then_some(max_edge)).map_err(|e2| format!("{e}; smart preview: {e2}"))
             }
             (r, _) => r,
         }
@@ -642,7 +646,7 @@ fn share_key(
     content: Option<Hash128>,
     max_edge: usize,
     loader: Option<&FileLoader>,
-    fallback: Option<&std::path::Path>,
+    fallback: Option<(&std::path::Path, bool)>,
     denoise: Option<&(DenoiseSpec, PairLoader)>,
     options: &LoadOptions,
     reduced: Option<&ReducedLoader>,
@@ -758,6 +762,11 @@ pub struct MediaCache {
     /// The library's thumbnails folder ([`crate::smart::thumb_dir`]): small smart previews device sync
     /// brings; a photo with no smart preview renders from its thumbnail the same way.
     pub thumb_dir: Option<std::path::PathBuf>,
+    /// A phone's grid thumbnails ([`crate::memory::COMPACT`]; tests of the phone's turn it on): a smart preview
+    /// standing in for an original is decoded at the thumbnail's size ([`SourceRef::Smart`]'s `max_edge`, a
+    /// [`SourceRef::File`]'s `fallback_fit`), and a cell is served from a thumbnail of the same look stored at a
+    /// larger size ([`KeptThumb`]'s `serve_larger`). A computer decodes the proxy whole and renders each size.
+    pub phone_thumbs: bool,
     /// Photos whose file (smart preview or original) arrived from another device (peer sync) while the app ran: the
     /// number of the arrival, from [`Self::arrivals`]. A grid cell that failed before it asks again
     /// ([`Self::arrival`]). Bounded: a cleared one reads as "not seen yet", which costs one more try.
@@ -865,6 +874,7 @@ impl Default for MediaCache {
             file_bytes: None,
             smart_dir: None,
             thumb_dir: None,
+            phone_thumbs: crate::memory::COMPACT,
             arrived: HashMap::new(),
             arrivals: 0,
             availability: Default::default(),
@@ -1251,11 +1261,12 @@ impl MediaCache {
             // (a proxy cut short fails to load, like the offline original; the worker's fallback
             // in `SourceRef::load` only uses a proxy that passes `smart::is_valid`)
             if self.availability.is_offline(path) && self.availability.exists(&sp.to_string_lossy()) == Some(true) {
-                return SourceRef::Smart { path: sp, max_edge };
+                return SourceRef::Smart { path: sp, max_edge: self.phone_thumbs.then_some(max_edge) };
             }
             let mut r = self.origin_ref(&p.source, max_edge);
-            if let SourceRef::File { fallback, .. } = &mut r {
+            if let SourceRef::File { fallback, fallback_fit, .. } = &mut r {
                 *fallback = Some(sp);
+                *fallback_fit = self.phone_thumbs;
             }
             return r;
         }
@@ -1278,6 +1289,7 @@ impl MediaCache {
                         max_edge,
                         loader: None,
                         fallback: None,
+                        fallback_fit: false,
                         denoise: None,
                         options: LoadOptions::default(),
                         reduced: None,
@@ -1289,6 +1301,7 @@ impl MediaCache {
                 max_edge,
                 loader: self.file_loader.clone(),
                 fallback: None,
+                fallback_fit: false,
                 denoise: None,
                 options: LoadOptions::default(),
                 reduced: None,
@@ -1760,7 +1773,7 @@ impl RenderJob {
                 crate::diag::hit(crate::diag::Hit::Stored);
                 return Some((*key, img, false));
             }
-            let kept = self.kept.as_ref()?;
+            let kept = self.kept.as_ref().filter(|k| k.serve_larger)?;
             let (real, img) = kept.larger_keys().find_map(|k| cache.get_at(self.cache_generation, k).map(|img| (k, img)))?;
             crate::diag::hit(crate::diag::Hit::Larger);
             Some((real, img, true))
@@ -2499,6 +2512,9 @@ pub struct KeptThumb {
     /// [`sensor_key`].
     sensor: u64,
     salt: u64,
+    /// A thumbnail of this look stored at a larger size serves this job, fitted down ([`Self::larger_keys`]): a
+    /// phone's ([`MediaCache::phone_thumbs`]). A computer renders each size.
+    serve_larger: bool,
 }
 
 impl KeptThumb {
@@ -2706,7 +2722,7 @@ impl crate::Session {
             && let SourceRef::File { max_edge, .. }
             | SourceRef::Demo { max_edge, .. }
             | SourceRef::Video { max_edge, .. }
-            | SourceRef::Smart { max_edge, .. } = &mut source
+            | SourceRef::Smart { max_edge: Some(max_edge), .. } = &mut source
         {
             *max_edge = needed.min(*max_edge);
         }
@@ -2760,6 +2776,7 @@ impl crate::Session {
             version,
             sensor,
             salt: thumb_salt,
+            serve_larger: self.media.phone_thumbs,
         });
         let placement = (!before).then(|| self.placement_with(&p, &settings, apply_crop));
         Some(RenderJob {
@@ -4239,7 +4256,7 @@ mod tests {
     /// A grid thumbnail of a photo whose original is not here renders from its 2560 px smart preview decoded at the
     /// thumbnail level's size (DCT-scaled), never whole: the phone's grid decoded the whole preview as 3 x f32 a pixel
     /// (56 MB) for every 384 or 512 px thumbnail. Both ways the preview is found: known to be the source, and the
-    /// render worker's fallback for an original not known to be missing.
+    /// render worker's fallback for an original not known to be missing. (A phone's: [`MediaCache::phone_thumbs`].)
     #[test]
     fn a_grid_thumbnail_decodes_a_smart_preview_at_thumbnail_size() {
         let dir = std::env::temp_dir().join(format!("lcc-thumb-smart-size-{}", std::process::id()));
@@ -4254,6 +4271,7 @@ mod tests {
             let mut s = crate::Session::new();
             s.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(p.clone()) }).unwrap();
             s.media.smart_dir = Some(crate::smart::dir(&dir));
+            s.media.phone_thumbs = true;
             s
         };
         for bucket in [256, 384, 512] {
@@ -4294,6 +4312,7 @@ mod tests {
     #[test]
     fn a_stored_larger_thumbnail_of_the_same_look_serves_a_smaller_cell() {
         let mut s = crate::Session::with_demo();
+        s.media.phone_thumbs = true;
         let id = s.active().unwrap();
         let r = s.thumb_job(id, 384).unwrap().run();
         assert!(r.loaded.is_some(), "the first thumbnail renders");
@@ -4308,6 +4327,54 @@ mod tests {
         // an edit: the stored 384 and 512 px thumbnails are another look and are not used
         s.execute("develop.set", &serde_json::json!({"values": {"light.exposure": 0.8}})).unwrap();
         assert!(s.thumb_job(id, 256).unwrap().run().loaded.is_some(), "an edited photo renders its own look");
+    }
+
+    /// A computer keeps its thumbnails as they were before the phone's rules ([`MediaCache::phone_thumbs`] off, its
+    /// default off Android): a smart preview standing in for an offline original is decoded whole, both when it is
+    /// known to be the source and as the render worker's fallback, and a cell renders its own size even when a larger
+    /// thumbnail of the same look is stored.
+    #[test]
+    fn a_computers_grid_thumbnails_keep_the_desktop_rules() {
+        assert_eq!(crate::Session::new().media.phone_thumbs, cfg!(target_os = "android"), "a phone's rules only on a phone");
+        let dir = std::env::temp_dir().join(format!("lcc-thumb-smart-desktop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let p =
+            Photo::new(PhotoId(1), Source::File { path: dir.join("Synced/a.jpg").to_string_lossy().to_string() }, "a.jpg", "JPEG", 4000, 3000, "");
+        let smart = crate::smart::sharded_file_path(&crate::smart::dir(&dir), &p);
+        std::fs::create_dir_all(smart.parent().unwrap()).unwrap();
+        std::fs::write(&smart, crate::smart::encode(&lcc_scenes::demo_library()[0].render(1600, 1200), None).unwrap()).unwrap();
+        let session = || {
+            let mut s = crate::Session::new();
+            s.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(p.clone()) }).unwrap();
+            s.media.smart_dir = Some(crate::smart::dir(&dir));
+            s.media.phone_thumbs = false;
+            s
+        };
+        let mut s = session();
+        let job = s.thumb_job(p.id, 256).unwrap();
+        assert!(matches!(job.source, SourceRef::Smart { max_edge: None, .. }), "the smart preview is the source, whole");
+        let r = job.run();
+        assert_eq!(r.loaded.expect("the decoded source").image.width, 1600, "decoded whole");
+        let mut s = session();
+        s.media.availability.set_probe(Arc::new(|_| {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            false
+        }));
+        s.media.availability.run_in_background(Arc::new(|| {}));
+        let job = s.thumb_job(p.id, 256).unwrap();
+        assert!(matches!(job.source, SourceRef::File { fallback_fit: false, .. }), "the original is tried first");
+        let r = job.run();
+        assert_eq!(r.loaded.expect("the decoded source").image.width, 1600, "the fallback decoded whole");
+        let _ = std::fs::remove_dir_all(&dir);
+        // a stored 384 px thumbnail does not serve a 256 px cell: it renders
+        let mut s = crate::Session::with_demo();
+        s.media.phone_thumbs = false;
+        let id = s.active().unwrap();
+        assert!(s.thumb_job(id, 384).unwrap().run().loaded.is_some());
+        let r = s.thumb_job(id, 256).unwrap().run();
+        assert!(r.loaded.is_some(), "a computer renders the 256 px thumbnail afresh");
+        let img = r.rendered.unwrap().image;
+        assert_eq!(img.width.max(img.height), 256);
     }
 
     /// A photo edited since its last view (an Auto Sync edit, its thumbnail built with the edit)
@@ -4488,6 +4555,7 @@ mod tests {
                 Ok((image, loaded_info.clone()))
             })),
             fallback: None,
+            fallback_fit: false,
             denoise: None,
             options: Default::default(),
             reduced: None,
@@ -4519,6 +4587,7 @@ mod tests {
             max_edge: 64,
             loader: Some(Arc::new(|_, _, _| Ok((Rgb32f::new(64, 64), SourceInfo::default())))),
             fallback: None,
+            fallback_fit: false,
             denoise: None,
             options: Default::default(),
             reduced: None,
@@ -4554,6 +4623,7 @@ mod tests {
             max_edge: 64,
             loader: Some(Arc::new(|_, _, _| Ok((Rgb32f::new(64, 64), SourceInfo::default())))),
             fallback: None,
+            fallback_fit: false,
             denoise: Some((spec("old"), pair)),
             options: Default::default(),
             reduced: None,
@@ -4592,6 +4662,7 @@ mod tests {
                 max_edge: 64,
                 loader: Some(loader.clone()),
                 fallback: None,
+                fallback_fit: false,
                 denoise: None,
                 options: Default::default(),
                 reduced: None,
@@ -4649,6 +4720,7 @@ mod tests {
             max_edge: 64,
             loader: Some(Arc::new(move |_, _, _| Ok((loaded_pixels.clone(), loaded_info.clone())))),
             fallback: None,
+            fallback_fit: false,
             denoise: None,
             options: LoadOptions::of(&d),
             reduced: None,

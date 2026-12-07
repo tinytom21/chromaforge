@@ -665,6 +665,7 @@ mod tests {
             max_edge: 2560,
             loader: None,
             fallback: None,
+            fallback_fit: false,
             denoise: None,
             options: Default::default(),
             reduced: None,
