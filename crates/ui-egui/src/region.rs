@@ -830,11 +830,15 @@ pub fn tile_render_window(full: (usize, usize), tile: PixelWindow) -> PixelWindo
 }
 
 /// The most tiles one view asks for in a frame (a bound whatever the zoom and canvas), all of which
-/// fit [`tile_budget`] (a view's own tiles must not evict each other): 64, and on a phone as many as
-/// its share holds ([`lcc_engine::memory::Shares::max_tiles`]).
+/// fit [`tile_budget`] on a computer and a phone (a view's own tiles must not evict each other): 64,
+/// and on a phone as many as its share holds ([`lcc_engine::memory::Shares::max_tiles`]). A browser
+/// keeps [`WEB_MAX_TILES`].
 pub fn max_tiles() -> usize {
-    if cfg!(target_arch = "wasm32") { (tile_budget() / lcc_engine::memory::TILE_BYTES).clamp(1, 64) } else { lcc_engine::memory::limits().max_tiles }
+    if cfg!(target_arch = "wasm32") { WEB_MAX_TILES } else { lcc_engine::memory::limits().max_tiles }
 }
+
+/// [`max_tiles`] in a browser (the web build): what it always was.
+const WEB_MAX_TILES: usize = 64;
 /// The most tiles from the centre of the view, on each axis, that are looked at.
 const MAX_REACH: usize = 5;
 
@@ -1093,7 +1097,10 @@ mod tests {
             assert!(phone.max_tiles * TILE_BYTES <= phone.tiles, "{gb} GB: {} tiles in {}", phone.max_tiles, phone.tiles);
         }
         assert!(desktop.max_tiles * TILE_BYTES <= desktop.tiles);
-        assert!(max_tiles() * TILE_BYTES <= tile_budget(), "this build");
+        assert!(cfg!(target_arch = "wasm32") || max_tiles() * TILE_BYTES <= tile_budget(), "this build");
+        // a computer and the browser keep asking for up to 64 tiles a view (the phone's caps are its own)
+        assert_eq!(desktop.max_tiles, 64);
+        assert_eq!(super::WEB_MAX_TILES, 64);
         assert_eq!(MAX_SPAN % SNAP, 0);
     }
 
