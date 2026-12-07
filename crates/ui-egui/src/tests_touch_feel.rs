@@ -31,11 +31,11 @@ fn rect(h: &Headless, id: &str) -> Option<egui::Rect> {
 
 /// The demo library's grid in the Modern layout on the phone's screen.
 fn library() -> Headless {
-    // the viewer renders as a phone build's does (what the screen shows, at its pixels)
-    crate::region::set_screen_sized(true);
     let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [SCREEN_PX[0] / PPP, SCREEN_PX[1] / PPP], PPP);
     assert_eq!(exec(&mut h, "view.modernLayout", json!({"on": true}))["ok"], true);
+    // the phone build's Modern layout
+    h.app.ui.modern.phone = true;
     exec(&mut h, "view.squareGrid", json!({}));
     h
 }
