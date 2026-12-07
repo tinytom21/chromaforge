@@ -192,7 +192,7 @@ fn scroll_handle(app: &mut LccApp, ui: &egui::Ui, area: Rect) {
         return;
     }
     let track_h = bottom - top;
-    let look = HandleLook::of(crate::modern::phone());
+    let look = HandleLook::of(crate::modern::phone(app));
     let thumb_h = ((total - max) / total * track_h).clamp(look.min, track_h);
     let span = (track_h - thumb_h).max(1.0);
     let at = (offset / max).clamp(0.0, 1.0) * span;

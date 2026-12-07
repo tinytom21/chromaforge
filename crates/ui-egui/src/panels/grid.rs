@@ -462,7 +462,7 @@ impl GridAnchor {
 /// The smallest thumbnail size the grid draws: the desktop's minimum, or the phone's Modern layout's
 /// ([`crate::modern::phone`]), which a pinch reaches ([`crate::state::THUMB_SIZE_MIN_PHONE`]).
 pub(crate) fn thumb_min(app: &LccApp) -> f32 {
-    thumb_min_for(crate::modern::on(app) && crate::modern::phone())
+    thumb_min_for(crate::modern::on(app) && crate::modern::phone(app))
 }
 
 /// [`thumb_min`] for the phone's Modern layout (`phone`) or any other (a computer's, Modern or not).
@@ -821,7 +821,7 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
     }
     // where the view is in the shoot: "1,234 / 2,233" by the scroll bar while it is dragged or the view scrolls.
     // The phone's fast-scroll handle carries a small date label instead (below).
-    if date_label(modern, crate::modern::phone()) {
+    if date_label(modern, crate::modern::phone(app)) {
         // (without date groups, the day the first photo at the top of the view was taken)
         let top = viewport_seen.top();
         let date = match scroll_date_key(&runs, &lay.rows, top) {
