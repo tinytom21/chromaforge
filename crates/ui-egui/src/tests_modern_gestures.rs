@@ -133,8 +133,8 @@ fn the_shot_info_strip_keeps_clear_of_the_modern_dock() {
 #[test]
 fn the_grid_fast_scroll_handle_appears_and_jumps_to_either_end() {
     // the phone's handle and date label (a computer's Modern layout keeps the desktop's: `modern_library`'s tests)
-    crate::region::set_screen_sized(true);
     let mut h = library([360.0, 420.0]);
+    h.app.ui.modern.phone = true;
     assert!(rect(&h, "modern:scrollHandle").is_none(), "hidden before the view moves");
     // (a request at a time, inside the handle's fade, so it is still there to be grabbed)
     h.request("ui.dragWidget", json!({"id": "grid:scroll", "fx": 0.3, "fy": 0.5, "dy": -60.0, "steps": 6}), T);
