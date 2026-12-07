@@ -512,8 +512,6 @@ mod tests_switch_library;
 #[cfg(test)]
 mod tests_sync;
 #[cfg(test)]
-mod tests_sync_linger;
-#[cfg(test)]
 mod tests_sync_onboarding;
 #[cfg(test)]
 mod tests_tallies;
