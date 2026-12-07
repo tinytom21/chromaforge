@@ -260,6 +260,14 @@ pub(crate) fn on(app: &LccApp) -> bool {
     app.ui.modern.enabled
 }
 
+/// The phone build's Modern layout (Android; tests of the phone turn it on with
+/// `region::set_screen_sized`, as they do for its viewer). What was made for the phone's screen (its
+/// grid's smallest thumbnails, its fast-scroll handle and date label) asks this: a computer's Modern
+/// layout keeps the desktop's.
+pub(crate) fn phone() -> bool {
+    crate::region::screen_sized()
+}
+
 // ------------------------------------------------------------------------ input: Back, insets, scrolling
 
 /// Before the frame's input reaches egui: the screen's insets become egui's safe area (so every

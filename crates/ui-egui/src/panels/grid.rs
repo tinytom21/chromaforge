@@ -487,10 +487,15 @@ impl GridAnchor {
     }
 }
 
-/// The smallest thumbnail size the grid draws: the desktop's minimum, or the Modern (phone)
-/// layout's, which a pinch reaches ([`crate::state::THUMB_SIZE_MIN_PHONE`]).
+/// The smallest thumbnail size the grid draws: the desktop's minimum, or the phone's Modern layout's
+/// ([`crate::modern::phone`]), which a pinch reaches ([`crate::state::THUMB_SIZE_MIN_PHONE`]).
 pub(crate) fn thumb_min(app: &LccApp) -> f32 {
-    if crate::modern::on(app) { crate::state::THUMB_SIZE_MIN_PHONE } else { crate::state::THUMB_SIZE_MIN }
+    thumb_min_for(crate::modern::on(app) && crate::modern::phone())
+}
+
+/// [`thumb_min`] for the phone's Modern layout (`phone`) or any other (a computer's, Modern or not).
+fn thumb_min_for(phone: bool) -> f32 {
+    if phone { crate::state::THUMB_SIZE_MIN_PHONE } else { crate::state::THUMB_SIZE_MIN }
 }
 
 /// The thumbnail size a pinch gives: `size` scaled by the pinch's `zoom` (more than 1 = fingers
@@ -842,8 +847,8 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
         let _ = app.run("library.select", json!({"ids": [], "mode": "replace"}));
     }
     // where the view is in the shoot: "1,234 / 2,233" by the scroll bar while it is dragged or the view scrolls.
-    // The Modern layout's fast-scroll handle carries a small date label instead (below).
-    if modern {
+    // The phone's fast-scroll handle carries a small date label instead (below).
+    if date_label(modern, crate::modern::phone()) {
         // (without date groups, the day the first photo at the top of the view was taken)
         let top = viewport_seen.top();
         let date = match scroll_date_key(&runs, &lay.rows, top) {
@@ -1425,6 +1430,13 @@ pub(crate) fn group_digits(n: usize) -> String {
         out.push(c);
     }
     out
+}
+
+/// Where the view is in the shoot is told by a small date label beside the fast-scroll handle: the
+/// phone's Modern layout (`modern`, `phone`). Any other grid, a computer's Modern one included, keeps
+/// the "1,234 / 2,233" label by the bar.
+fn date_label(modern: bool, phone: bool) -> bool {
+    modern && phone
 }
 
 /// The date group (its key: `2018-03-12`, `2018-03`, `2018`, empty for no date) of the photos at
@@ -2765,6 +2777,18 @@ mod tests {
         assert_eq!(resolve_group(GroupBy::Auto, 120.0), GroupBy::Month);
         assert_eq!(resolve_group(GroupBy::Auto, 220.0), GroupBy::Day);
         assert_eq!(resolve_group(GroupBy::Day, 45.0), GroupBy::Day, "a chosen grouping is kept");
+    }
+
+    /// A computer's grid, the Modern layout's included, keeps the desktop's smallest thumbnail size
+    /// (what the size keys and menus step down to) and the "1,234 / 2,233" position label; only the
+    /// phone's Modern layout reaches 45 points and shows the date label by its fast-scroll handle.
+    #[test]
+    fn only_the_phones_grid_has_the_small_minimum_and_the_date_label() {
+        assert_eq!(thumb_min_for(false), crate::state::THUMB_SIZE_MIN);
+        assert_eq!(thumb_min_for(true), crate::state::THUMB_SIZE_MIN_PHONE);
+        assert!(!date_label(true, false), "a computer's Modern grid: the position label");
+        assert!(!date_label(false, false) && !date_label(false, true), "Classic: the position label");
+        assert!(date_label(true, true), "the phone's: the date label");
     }
 
     #[test]
