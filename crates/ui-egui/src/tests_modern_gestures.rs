@@ -132,6 +132,8 @@ fn the_shot_info_strip_keeps_clear_of_the_modern_dock() {
 /// library. It fades away again once the view stops.
 #[test]
 fn the_grid_fast_scroll_handle_appears_and_jumps_to_either_end() {
+    // the phone's handle and date label (a computer's Modern layout keeps the desktop's: `modern_library`'s tests)
+    crate::region::set_screen_sized(true);
     let mut h = library([360.0, 420.0]);
     assert!(rect(&h, "modern:scrollHandle").is_none(), "hidden before the view moves");
     // (a request at a time, inside the handle's fade, so it is still there to be grabbed)
