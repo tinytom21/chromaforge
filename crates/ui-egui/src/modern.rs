@@ -167,6 +167,12 @@ impl ModernUi {
     pub(crate) fn finger_scroll(&self) -> bool {
         self.scroller.finger_scroll()
     }
+
+    /// The last press was a mouse's (or a pen's without touch), not a finger's: it gets the
+    /// desktop's behaviour (no swipe, no scroll of its own).
+    pub(crate) fn mouse(&self) -> bool {
+        self.mouse
+    }
 }
 
 // (derivable only where `cfg!(target_os = "android")` is false)

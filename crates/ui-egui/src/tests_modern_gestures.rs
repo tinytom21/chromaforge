@@ -676,6 +676,27 @@ fn swiping_the_photo_moves_to_the_next_or_previous_photo() {
     assert_eq!(h.app.ui.module, ModuleId::Develop);
 }
 
+/// A mouse's sideways drag on the photo at Fit, in a computer's Modern layout, stays on the photo:
+/// only a finger swipes to the next one.
+#[test]
+fn a_mouse_drag_on_the_photo_does_not_change_the_photo() {
+    let mut h = develop([360.0, 700.0]);
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
+    let active = |h: &Headless| h.app.session.active().map(|p| p.0);
+    let drag = |h: &mut Headless| {
+        let r = ask(h, "ui.dragWidget", json!({"id": "modern:canvas", "fx": 0.5, "fy": 0.4, "dx": -220.0, "dy": 0.0, "steps": 8}));
+        assert_eq!(r["ok"], true, "{r}");
+        h.step_until(SETTLE, |h| crate::modern_swipe::offset(&h.view.ctx) == 0.0);
+    };
+    h.app.ui.modern.mouse_in_tests = true;
+    drag(&mut h);
+    assert_eq!(active(&h), Some(ids[0]), "a mouse's drag is not a swipe");
+    // (the same drag of a finger is: the next photo)
+    h.app.ui.modern.mouse_in_tests = false;
+    drag(&mut h);
+    assert_eq!(active(&h), Some(ids[1]), "a finger's swipe left is the next photo");
+}
+
 /// The photo is under the finger the frame it moves in, one to one (not a frame behind, not a share
 /// of the way), the next photo moves in beside it, and lifting past a third of the width pages on
 /// from where the finger left it, settling in place; short of a third it springs back.
