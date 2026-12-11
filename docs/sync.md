@@ -126,6 +126,10 @@ travel (`↑` this device is ahead, `↓` another is, none in step). The arrow p
 3. The threads never touch the catalog: they ask the session, which answers from `sync.tick` (the app calls it
    once a second while sync runs, Settings open or not). The catalog keeps one writer.
 4. Exchanges run about 2 s after a change here and every 20 s otherwise; **Sync Now** runs them at once.
+5. What the other device sends is hostile input: a message is an error, never a panic, when it is cut short,
+   names a depth that isn't `none`/`thumb`/`preview`/`full`, asks for more than `MAX_GETS` (64) files, or says a
+   file is larger than `proto::max_blob(depth)` (`MAX_THUMB`, 32 MiB, for a thumbnail; `MAX_BLOB` for the rest),
+   which is checked before any byte is read, and by the sender before any byte is sent.
 
 ## Thumbnails and previews
 
